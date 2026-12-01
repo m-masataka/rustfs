@@ -469,8 +469,9 @@ fn clear_bucket_overrides(bucket: &str) {
     crate::bucket::etag::set_bucket_xxh3_etag(bucket, false);
 }
 
-/// Publish application-owned bytes on every cache install path.
-fn sync_on_demand_migration(bucket: &str, bm: &BucketMetadata) {
+/// Publish application-owned bytes (on-demand migration source, external
+/// mount table) on every cache install path, one hook call per config file.
+fn sync_app_owned_configs(bucket: &str, bm: &BucketMetadata) {
     if let Some(hook) = BUCKET_CONFIG_PUBLISH_HOOK.get() {
         hook(
             bucket,
@@ -478,12 +479,19 @@ fn sync_on_demand_migration(bucket: &str, bm: &BucketMetadata) {
             bm.on_demand_migration_config()
                 .map(|(bytes, stamp)| (bytes, stamp, bm.bucket_incarnation_id)),
         );
+        hook(
+            bucket,
+            super::metadata::BUCKET_EXTERNAL_MOUNTS_CONFIG,
+            bm.external_mounts_config()
+                .map(|(bytes, stamp)| (bytes, stamp, bm.bucket_incarnation_id)),
+        );
     }
 }
 
-fn clear_on_demand_migration(bucket: &str) {
+fn clear_app_owned_configs(bucket: &str) {
     if let Some(hook) = BUCKET_CONFIG_PUBLISH_HOOK.get() {
         hook(bucket, super::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG, None);
+        hook(bucket, super::metadata::BUCKET_EXTERNAL_MOUNTS_CONFIG, None);
     }
 }
 
@@ -2926,7 +2934,7 @@ impl BucketMetadataSys {
                 if removed {
                     BucketTargetSys::get().delete(bucket).await;
                     clear_bucket_overrides(bucket);
-                    clear_on_demand_migration(bucket);
+                    clear_app_owned_configs(bucket);
                 }
             }
             return Ok(());
@@ -2964,7 +2972,7 @@ impl BucketMetadataSys {
                 self.missing_buckets.invalidate(bucket).await;
                 sync_bucket_target_sys(bucket, &bm).await;
                 sync_bucket_overrides(bucket, &bm);
-                sync_on_demand_migration(bucket, &bm);
+                sync_app_owned_configs(bucket, &bm);
             }
             MetadataLoadMode::Initial => {
                 let _publish_guard = self
@@ -3012,7 +3020,7 @@ impl BucketMetadataSys {
             if removed {
                 BucketTargetSys::get().delete(bucket).await;
                 clear_bucket_overrides(bucket);
-                clear_on_demand_migration(bucket);
+                clear_app_owned_configs(bucket);
             }
             return Ok(true);
         }
@@ -3035,7 +3043,7 @@ impl BucketMetadataSys {
         self.missing_buckets.invalidate(bucket).await;
         sync_bucket_target_sys(bucket, &metadata).await;
         sync_bucket_overrides(bucket, &metadata);
-        sync_on_demand_migration(bucket, &metadata);
+        sync_app_owned_configs(bucket, &metadata);
         Ok(true)
     }
 
@@ -3069,7 +3077,7 @@ impl BucketMetadataSys {
             self.missing_buckets.invalidate(&bucket).await;
             sync_bucket_target_sys(&bucket, &bm).await;
             sync_bucket_overrides(&bucket, &bm);
-            sync_on_demand_migration(&bucket, &bm);
+            sync_app_owned_configs(&bucket, &bm);
         }
     }
 
@@ -3093,7 +3101,7 @@ impl BucketMetadataSys {
         if removed {
             BucketTargetSys::get().delete(bucket).await;
             clear_bucket_overrides(bucket);
-            clear_on_demand_migration(bucket);
+            clear_app_owned_configs(bucket);
         }
         removed || removed_fabricated
     }
@@ -3448,7 +3456,7 @@ impl BucketMetadataSys {
                 self.missing_buckets.invalidate(bucket).await;
                 sync_bucket_target_sys(bucket, &bm).await;
                 sync_bucket_overrides(bucket, &bm);
-                sync_on_demand_migration(bucket, &bm);
+                sync_app_owned_configs(bucket, &bm);
                 return Ok((bm, true));
             } else {
                 let exists = self
@@ -3980,7 +3988,7 @@ impl BucketMetadataSys {
         self.missing_buckets.invalidate(bucket).await;
         sync_bucket_target_sys(bucket, &metadata).await;
         sync_bucket_overrides(bucket, &metadata);
-        sync_on_demand_migration(bucket, &metadata);
+        sync_app_owned_configs(bucket, &metadata);
         Ok(BucketMetadataAuthority::Authoritative(metadata))
     }
 
@@ -7506,8 +7514,10 @@ mod tests {
 
     const ODM_JSON: &[u8] = br#"{"source":{"provider":"minio","endpoint":"https://legacy.example.com:9000","region":"auto","bucket":"legacy-bucket","credentials":{"access_key":"AK","secret_key":"SK"}}}"#;
 
+    const MOUNTS_JSON: &[u8] = br#"{"version":1,"mounts":[]}"#;
+
     type RecordedOdmConfig = Option<(Vec<u8>, OffsetDateTime, Uuid)>;
-    type RecordedOdmHookCall = (String, RecordedOdmConfig);
+    type RecordedOdmHookCall = (String, &'static str, RecordedOdmConfig);
 
     /// Every `(bucket, config)` the recording hook has seen. Tests filter by
     /// their own bucket name; the hook is process-wide and set once.
@@ -7516,9 +7526,18 @@ mod tests {
     fn install_recording_odm_hook() {
         BUCKET_CONFIG_PUBLISH_HOOK.get_or_init(|| {
             Box::new(|bucket, config_file, config| {
-                assert_eq!(config_file, super::super::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG);
+                let config_file = match config_file {
+                    super::super::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG => {
+                        super::super::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG
+                    }
+                    super::super::metadata::BUCKET_EXTERNAL_MOUNTS_CONFIG => {
+                        super::super::metadata::BUCKET_EXTERNAL_MOUNTS_CONFIG
+                    }
+                    other => panic!("unexpected published config file {other}"),
+                };
                 ODM_HOOK_CALLS.lock().unwrap().push((
                     bucket.to_string(),
+                    config_file,
                     config.map(|(bytes, stamp, incarnation)| (bytes.to_vec(), stamp, incarnation)),
                 ));
             })
@@ -7526,12 +7545,16 @@ mod tests {
     }
 
     fn odm_hook_calls(bucket: &str) -> Vec<RecordedOdmConfig> {
+        hook_calls(bucket, super::super::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG)
+    }
+
+    fn hook_calls(bucket: &str, config_file: &str) -> Vec<RecordedOdmConfig> {
         ODM_HOOK_CALLS
             .lock()
             .unwrap()
             .iter()
-            .filter(|(name, _)| name == bucket)
-            .map(|(_, config)| config.clone())
+            .filter(|(name, file, _)| name == bucket && *file == config_file)
+            .map(|(_, _, config)| config.clone())
             .collect()
     }
 
@@ -7550,6 +7573,7 @@ mod tests {
         }
 
         let incarnation = Uuid::new_v4();
+        let mounts_file = crate::bucket::metadata::BUCKET_EXTERNAL_MOUNTS_CONFIG;
         let expect_publish = |before: usize, label: &str| {
             let calls = odm_hook_calls(bucket);
             assert_eq!(calls.len(), before + 1, "{label} must publish exactly once");
@@ -7559,6 +7583,13 @@ mod tests {
                 "{label} must publish the stored bytes"
             );
             assert_eq!(calls.last().unwrap().as_ref().map(|(_, _, id)| *id), Some(incarnation));
+            let mounts = hook_calls(bucket, mounts_file);
+            assert_eq!(mounts.len(), before + 1, "{label} must publish the mount table alongside");
+            assert_eq!(
+                mounts.last().unwrap().as_ref().map(|(bytes, _, id)| (bytes.as_slice(), *id)),
+                Some((MOUNTS_JSON, incarnation)),
+                "{label} must publish the stored mount table"
+            );
         };
 
         // set (via persist_new_and_set, which installs through `set`).
@@ -7566,6 +7597,7 @@ mod tests {
         bm.bucket_incarnation_id = incarnation;
         bm.update_config(crate::bucket::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG, ODM_JSON.to_vec())
             .unwrap();
+        bm.update_config(mounts_file, MOUNTS_JSON.to_vec()).unwrap();
         let writer = BucketMetadataSys::new(ecstore.clone());
         let before = odm_hook_calls(bucket).len();
         writer.persist_new_and_set(bm).await.expect("metadata should persist");
@@ -7604,6 +7636,7 @@ mod tests {
         let calls = odm_hook_calls(bucket);
         assert_eq!(calls.len(), before + 1, "remove must withdraw exactly once");
         assert_eq!(calls.last().unwrap(), &None);
+        assert_eq!(hook_calls(bucket, mounts_file).last().unwrap(), &None, "remove withdraws the mount table");
 
         // Opaque bytes reach the application even if they are not valid JSON.
         let mut corrupt = BucketMetadata::new(bucket);

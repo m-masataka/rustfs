@@ -376,13 +376,13 @@ pub fn register_on_demand_migration_route(r: &mut S3Router<AdminOperation>) -> s
     Ok(())
 }
 
-fn custom_error(code: &'static str, status: StatusCode, message: String) -> S3Error {
+pub(crate) fn custom_error(code: &'static str, status: StatusCode, message: String) -> S3Error {
     let mut err = S3Error::with_message(S3ErrorCode::Custom(code.into()), message);
     err.set_status_code(status);
     err
 }
 
-fn bucket_from_params(params: &Params<'_, '_>) -> S3Result<String> {
+pub(crate) fn bucket_from_params(params: &Params<'_, '_>) -> S3Result<String> {
     let bucket = params.get("bucket").unwrap_or("").to_string();
     if bucket.is_empty() {
         return Err(admin_s3_error(S3ErrorCode::InvalidRequest, "bucket name is required"));
@@ -391,7 +391,7 @@ fn bucket_from_params(params: &Params<'_, '_>) -> S3Result<String> {
 }
 
 /// Authorize with `action` and confirm the bucket exists (404 otherwise).
-async fn authorize_for_bucket(req: &AdminRequest, action: AdminAction, bucket: &str) -> S3Result<Credentials> {
+pub(crate) async fn authorize_for_bucket(req: &AdminRequest, action: AdminAction, bucket: &str) -> S3Result<Credentials> {
     let cred = authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
 
     let Some(store) = object_store_from_envelope(req.envelope()) else {
@@ -439,7 +439,7 @@ fn parse_config(body: &[u8]) -> S3Result<OnDemandMigrationConfig> {
     })
 }
 
-fn is_dry_run(req: &AdminRequest) -> bool {
+pub(crate) fn is_dry_run(req: &AdminRequest) -> bool {
     extract_query_params(req.uri())
         .get(DRY_RUN_QUERY)
         .is_some_and(|value| value.eq_ignore_ascii_case("true"))
@@ -530,7 +530,7 @@ fn backfill_error(bucket: &str, err: BackfillError) -> S3Error {
 /// naming one of them with the same bucket is rejected as a self-reference.
 /// Single-node local-disk layouts carry no host and contribute nothing; the
 /// outbound endpoint policy still refuses loopback sources for them.
-fn local_endpoints() -> Vec<String> {
+pub(crate) fn local_endpoints() -> Vec<String> {
     let mut endpoints: Vec<String> = current_endpoints_handle()
         .map(|pools| {
             pools
@@ -638,7 +638,7 @@ pub(crate) fn source_client_spec(config: &OnDemandMigrationConfig) -> SourceClie
 /// Anonymous S3 sources are not wired yet
 /// (ODM-05 adds the credential-less path), so `MissingCredentials` is a 400
 /// naming the field instead of an opaque internal error.
-fn client_build_error(err: RemoteS3ClientError) -> S3Error {
+pub(crate) fn client_build_error(err: RemoteS3ClientError) -> S3Error {
     match err {
         RemoteS3ClientError::BackendNotCompiled(provider) => custom_error(
             ERR_CODE_BACKEND_NOT_COMPILED,
@@ -682,7 +682,7 @@ async fn probe_source(bucket: &str, config: &OnDemandMigrationConfig) -> S3Resul
     }
 }
 
-fn format_updated_at(updated_at: OffsetDateTime) -> S3Result<String> {
+pub(crate) fn format_updated_at(updated_at: OffsetDateTime) -> S3Result<String> {
     updated_at
         .format(&Rfc3339)
         .map_err(|err| admin_s3_error(S3ErrorCode::InternalError, format!("failed to format timestamp: {err}")))
@@ -745,6 +745,17 @@ impl Operation for SetBucketOnDemandMigrationHandler {
         let body = read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, &path, &cred.secret_key).await?;
         let config = parse_config(&body)?;
         validate_config(&bucket, &config).await?;
+        // A mount is authoritative below its mount point; a migration would
+        // store objects there that the mount then hides.
+        let metadata = metadata_sys::get(&bucket)
+            .await
+            .map_err(|err| admin_s3_error(S3ErrorCode::InternalError, format!("failed to read bucket metadata: {err}")))?;
+        if metadata.external_mounts_config().is_some() {
+            return Err(admin_s3_error(
+                S3ErrorCode::InvalidRequest,
+                format!("bucket {bucket} has external mounts; on-demand migration cannot be configured alongside them"),
+            ));
+        }
         let probe = probe_source(&bucket, &config).await?;
 
         let updated_at = if dry_run {

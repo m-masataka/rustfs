@@ -55,6 +55,7 @@ impl GetObjectReadCondition for ConditionalRead {
                 .is_some_and(|number| number > 1 && !metadata.parts.iter().any(|part| part.number == number))
     }
 }
+use crate::external_mount::{ExternalMountSys, MountState};
 use crate::on_demand_migration::{
     BucketOdmState, OdmLookup, OdmOp, OdmOutcome, OnDemandMigrationSys, PullError, PullLeader, PullOutcome, PullReason, PullSlot,
     RangeGetPolicy, SourceBody, SourceClient, SourceError, SourceGet, SourceHead, commit_inline, idle_guarded_body,
@@ -4649,6 +4650,60 @@ impl DefaultObjectUsecase {
         }
     }
 
+    /// GET of a key under an external mount point: the source is the only
+    /// answer, so the local store is never read and nothing is written back.
+    /// `None` when no mount covers the key, or the request carries the
+    /// anti-loop marker and must be answered locally.
+    async fn external_mount_get(
+        envelope: &RequestEnvelope,
+        store: &Arc<ECStore>,
+        bucket: &str,
+        key: &str,
+        range: Option<&HTTPRangeSpec>,
+        opts: &ObjectOptions,
+        part_number: Option<usize>,
+    ) -> Option<S3Result<Box<GetObjectOutputFacts>>> {
+        if opts.proxy_header_set {
+            return None;
+        }
+        let mount = ExternalMountSys::get().mount_for_key(bucket, key)?;
+        Some(Self::external_mount_get_from(envelope, store, bucket, key, &mount, range, opts, part_number).await)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn external_mount_get_from(
+        envelope: &RequestEnvelope,
+        store: &Arc<ECStore>,
+        bucket: &str,
+        key: &str,
+        mount: &MountState,
+        range: Option<&HTTPRangeSpec>,
+        opts: &ObjectOptions,
+        part_number: Option<usize>,
+    ) -> S3Result<Box<GetObjectOutputFacts>> {
+        external_mount_read_gate(envelope, store, bucket, mount, opts, part_number).await?;
+        let relative_key = mount
+            .relative_key(key)
+            .filter(|relative| !relative.is_empty())
+            .ok_or_else(|| S3Error::with_default_message(S3ErrorCode::NoSuchKey))?;
+        let state = mount.source().await;
+        let lookup = state
+            .resolve_key(relative_key)
+            .ok_or_else(|| S3Error::with_default_message(S3ErrorCode::NoSuchKey))?;
+        let (state, client) = match odm_get_verdict(lookup) {
+            OdmGetVerdict::Fail(err) => return Err(err),
+            OdmGetVerdict::Consult { state, client } => (state, client),
+        };
+        match odm_get_passthrough(&state, client.as_ref(), envelope.headers(), relative_key, range, None).await {
+            OdmGetReply::Served { output, .. } => Ok(output),
+            OdmGetReply::Error(err) => Err(err),
+            OdmGetReply::RetryLocal => Err(S3Error::with_message(
+                S3ErrorCode::InternalError,
+                "an external mount read has no local copy to retry",
+            )),
+        }
+    }
+
     /// On-demand migration read-through for a GET miss (rustfs/backlog#2156):
     /// consulted only after the local read and the replication proxy both
     /// missed. `None` means the runtime does not intervene and the caller
@@ -4917,6 +4972,28 @@ impl DefaultObjectUsecase {
             }
             None => (opts, None),
         };
+
+        // External mount (read-only view of a source bucket): below a mount
+        // point the source is authoritative and the local store is not read.
+        if let Some(result) = Self::external_mount_get(&envelope, &store, &bucket, &key, rs.as_ref(), &opts, part_number).await {
+            return match result {
+                Ok(mut output) => {
+                    if envelope.website_read().is_none() {
+                        output.dto.website_redirect_location = None;
+                    }
+                    lifecycle.finish_ok();
+                    // The source output already carries `Accept-Ranges`.
+                    let response = read_answer(&bucket, envelope.method(), envelope.headers(), *output).await;
+                    let result = Ok(response);
+                    complete_read(helper.version_id(version_id_for_event), &result);
+                    result
+                }
+                Err(err) => {
+                    lifecycle.finish_err();
+                    finish_object_read_error(&mut envelope, helper.version_id(version_id_for_event), err).await
+                }
+            };
+        }
 
         let manager = get_concurrency_manager();
 

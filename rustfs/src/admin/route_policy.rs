@@ -49,6 +49,7 @@ const EXPORT_IAM: AdminActionRef = AdminActionRef::new("ExportIAMAction");
 const FORCE_UNLOCK: AdminActionRef = AdminActionRef::new("ForceUnlockAdminAction");
 const GET_BUCKET_TARGET: AdminActionRef = AdminActionRef::new("GetBucketTargetAction");
 const GET_BUCKET_ON_DEMAND_MIGRATION: AdminActionRef = AdminActionRef::new("GetBucketOnDemandMigrationAction");
+const GET_BUCKET_EXTERNAL_MOUNT: AdminActionRef = AdminActionRef::new("GetBucketExternalMountAction");
 const GET_GROUP: AdminActionRef = AdminActionRef::new("GetGroupAdminAction");
 const GET_USER: AdminActionRef = AdminActionRef::new("GetUserAdminAction");
 const GET_METRICS: AdminActionRef = AdminActionRef::new("GetMetricsAction");
@@ -101,6 +102,7 @@ const SERVER_UPDATE: AdminActionRef = AdminActionRef::new("ServerUpdateAdminActi
 const SET_BUCKET_QUOTA: AdminActionRef = AdminActionRef::new("SetBucketQuotaAdminAction");
 const SET_BUCKET_TARGET: AdminActionRef = AdminActionRef::new("SetBucketTargetAction");
 const SET_BUCKET_ON_DEMAND_MIGRATION: AdminActionRef = AdminActionRef::new("SetBucketOnDemandMigrationAction");
+const SET_BUCKET_EXTERNAL_MOUNT: AdminActionRef = AdminActionRef::new("SetBucketExternalMountAction");
 const SET_TABLE: AdminActionRef = AdminActionRef::new("SetTableAction");
 const SET_TABLE_BUCKET: AdminActionRef = AdminActionRef::new("SetTableBucketAction");
 const SET_TABLE_LIFECYCLE: AdminActionRef = AdminActionRef::new("SetTableLifecycleAction");
@@ -531,6 +533,24 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         "/rustfs/admin/v3/on-demand-migration/{bucket}/backfill",
         GET_BUCKET_ON_DEMAND_MIGRATION,
         RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Put,
+        "/rustfs/admin/v3/external-mount/{bucket}",
+        SET_BUCKET_EXTERNAL_MOUNT,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v3/external-mount/{bucket}",
+        GET_BUCKET_EXTERNAL_MOUNT,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Delete,
+        "/rustfs/admin/v3/external-mount/{bucket}",
+        SET_BUCKET_EXTERNAL_MOUNT,
+        RouteRiskLevel::High,
     ),
     admin(
         HttpMethod::Get,
@@ -2776,6 +2796,16 @@ mod tests {
             SET_BUCKET_ON_DEMAND_MIGRATION,
         );
         assert_not_action(HttpMethod::Put, "/rustfs/admin/v3/on-demand-migration/{bucket}", SET_BUCKET_TARGET);
+    }
+
+    #[test]
+    fn route_policy_splits_external_mount_into_set_and_get_actions() {
+        let route = "/rustfs/admin/v3/external-mount/{bucket}";
+        assert_action(HttpMethod::Put, route, SET_BUCKET_EXTERNAL_MOUNT);
+        assert_action(HttpMethod::Delete, route, SET_BUCKET_EXTERNAL_MOUNT);
+        assert_action(HttpMethod::Get, route, GET_BUCKET_EXTERNAL_MOUNT);
+        assert_not_action(HttpMethod::Get, route, SET_BUCKET_EXTERNAL_MOUNT);
+        assert_not_action(HttpMethod::Put, route, SET_BUCKET_ON_DEMAND_MIGRATION);
     }
 
     #[test]

@@ -25,6 +25,7 @@ use rustfs_gateway_types::dto as gateway_dto;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::http::headers::AMZ_RESTORE;
 
+use crate::external_mount::{ExternalMountSys, MountState};
 use crate::on_demand_migration::{
     BucketOdmState, HeadPolicy, OdmLookup, OdmOp, OdmOutcome, OnDemandMigrationSys, SourceClient, SourceError, SourceHead,
 };
@@ -239,6 +240,12 @@ pub(super) async fn odm_head_from_source<S: OdmHeadSource>(
     source: &S,
     key: &str,
 ) -> S3Result<HeadObjectOutputFacts> {
+    odm_source_head(state, source, key).await.and_then(odm_head_output)
+}
+
+/// The source's HEAD of `key` with the same accounting and error mapping as
+/// [`odm_head_from_source`], before it is mapped onto the output.
+pub(super) async fn odm_source_head<S: OdmHeadSource>(state: &BucketOdmState, source: &S, key: &str) -> S3Result<SourceHead> {
     let started = Instant::now();
     let result = source.head_object(key).await;
     state.observe_source(started.elapsed(), key, result.as_ref().err());
@@ -246,7 +253,7 @@ pub(super) async fn odm_head_from_source<S: OdmHeadSource>(
     match result {
         Ok(head) => {
             stats.record_request(OdmOp::Head, OdmOutcome::SourceHit);
-            odm_head_output(head)
+            Ok(head)
         }
         Err(SourceError::NotFound) => {
             stats.record_request(OdmOp::Head, OdmOutcome::SourceMiss);
@@ -264,6 +271,54 @@ pub(super) async fn odm_head_from_source<S: OdmHeadSource>(
 }
 
 impl DefaultObjectUsecase {
+    /// HEAD of a key under an external mount point, answered by the source
+    /// alone; conditional headers are evaluated against the source's HEAD.
+    /// `None` when no mount covers the key, or the request carries the
+    /// anti-loop marker and must be answered locally.
+    async fn external_mount_head(
+        req: &RequestEnvelope,
+        store: &ECStore,
+        bucket: &str,
+        key: &str,
+        opts: &ObjectOptions,
+        part_number: Option<usize>,
+    ) -> Option<S3Result<HeadObjectOutputFacts>> {
+        if opts.proxy_header_set {
+            return None;
+        }
+        let mount = ExternalMountSys::get().mount_for_key(bucket, key)?;
+        Some(Self::external_mount_head_from(req, store, bucket, key, &mount, opts, part_number).await)
+    }
+
+    async fn external_mount_head_from(
+        req: &RequestEnvelope,
+        store: &ECStore,
+        bucket: &str,
+        key: &str,
+        mount: &MountState,
+        opts: &ObjectOptions,
+        part_number: Option<usize>,
+    ) -> S3Result<HeadObjectOutputFacts> {
+        external_mount_read_gate(req, store, bucket, mount, opts, part_number).await?;
+        let relative_key = mount
+            .relative_key(key)
+            .filter(|relative| !relative.is_empty())
+            .ok_or_else(|| S3Error::new(S3ErrorCode::NoSuchKey))?;
+        let state = mount.source().await;
+        let lookup = state
+            .resolve_key(relative_key)
+            .ok_or_else(|| S3Error::new(S3ErrorCode::NoSuchKey))?;
+        match odm_head_verdict(lookup, OdmLocalMiss::NotFound) {
+            OdmHeadVerdict::Ignore => Err(S3Error::new(S3ErrorCode::NoSuchKey)),
+            OdmHeadVerdict::Fail(err) => Err(err),
+            OdmHeadVerdict::Consult { state, client } => {
+                let head = odm_source_head(&state, client.as_ref(), relative_key).await?;
+                odm_check_source_preconditions(req.headers(), &head)?;
+                odm_head_output(head)
+            }
+        }
+    }
+
     /// On-demand migration HEAD passthrough (rustfs/backlog#2155): consulted
     /// only after the local lookup and the replication proxy both missed.
     /// `None` means the runtime does not intervene and the caller keeps its
@@ -537,6 +592,19 @@ impl DefaultObjectUsecase {
             opts.metadata_cache_safe = true;
         }
         let opts = internal_object_info_lookup_opts(opts);
+
+        // External mount: below a mount point the source is authoritative and
+        // the local store is not read.
+        if let Some(result) = Box::pin(Self::external_mount_head(&req, &store, &bucket, &key, &opts, part_number)).await {
+            let output = match result {
+                Ok(output) => output,
+                Err(error) => return finish_object_read_error(&mut req, helper, error).await,
+            };
+            let response = read_answer(&bucket, req.method(), req.headers(), output).await;
+            let result = Ok(response);
+            complete_read(helper, &result);
+            return result;
+        }
 
         prepare_odm_read_generation(&store, &mut req, &bucket).await;
 

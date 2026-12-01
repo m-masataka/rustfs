@@ -168,7 +168,7 @@ fn interleave(objects: Vec<ObjectInfo>, prefixes: Vec<String>) -> Vec<SideEntry>
 /// last-modified are the source's own; the storage class is `STANDARD` and the
 /// owner (added by the output builder) is this bucket's, because the object is
 /// not local yet and RustFS can vouch for nothing else.
-fn source_object_info(bucket: &str, object: SourceObject) -> ObjectInfo {
+pub(crate) fn source_object_info(bucket: &str, object: SourceObject) -> ObjectInfo {
     ObjectInfo {
         bucket: bucket.to_string(),
         name: object.key,

@@ -48,6 +48,10 @@ mod persistence_parity;
 #[cfg(test)]
 pub mod on_demand_migration;
 
+// Read-only external mounts, driven against the on-demand migration fake source.
+#[cfg(test)]
+mod external_mount_test;
+
 // Socket-level network fault-injection proxy for black-box cluster tests
 // (backlog#1325 network fault-injection block): latency / blackhole / one-way
 // partition on the wire between nodes. Serves #1312/#1319 (lock-plane one-way

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### External mounts
+
+- **Read-only external mounts** ([docs/operations/external-mounts.md](docs/operations/external-mounts.md)): a bucket can mount existing S3-compatible buckets at directory-style prefixes, or as a whole, through `PUT|GET|DELETE /rustfs/admin/v3/external-mount/{bucket}` (`admin:SetBucketExternalMount`, `admin:GetBucketExternalMount`). Below a mount point GET, HEAD (Range and conditional headers included), `ListObjects` and `ListObjectsV2` are answered by the source on every request, nothing is stored locally, and object writes are refused with `AccessDenied`; the rest of the bucket stays writable. The table is stored in bucket metadata only when present; older builds ignore it.
+
 ### Notifications and audit
 
 - Notify and audit targets that keep the default `queue_dir` now work on native Windows: the defaults `/opt/rustfs/events` and `/opt/rustfs/audit` resolve per node, to `%ProgramData%\RustFS\events` and `%ProgramData%\RustFS\audit` on Windows, instead of failing validation as non-absolute paths. The new `RUSTFS_TARGET_STORE_DIR` (Helm `config.rustfs.target_store_dir`) relocates both default queues on any platform. Linux and macOS behavior is unchanged when it is unset, persisted configuration is unchanged, and pending entries are not migrated when the root changes. See `docs/operations/target-queue-storage.md`.

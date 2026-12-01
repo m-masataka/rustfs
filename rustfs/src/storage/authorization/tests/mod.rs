@@ -19,6 +19,7 @@ mod conditions;
 mod denial_audit;
 mod derived_credential_deny;
 mod explicit_iam_deny;
+mod external_mount;
 pub(crate) mod fixture;
 mod permission_auth;
 mod presigned_replication;

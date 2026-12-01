@@ -423,6 +423,7 @@ async fn validate_destination(api: &Arc<ECStore>, job: &Job) -> Result<Arc<crate
         || !metadata.notification_config_xml.is_empty()
         || !metadata.quota_config_json.is_empty()
         || !metadata.on_demand_migration_config_json.is_empty()
+        || !metadata.external_mounts_config_json.is_empty()
         || !metadata.lifecycle_config_xml.is_empty()
         || !metadata.table_bucket_config_json.is_empty()
         || !metadata.bucket_acl_config_json.is_empty()

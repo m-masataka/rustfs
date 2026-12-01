@@ -15,16 +15,19 @@
 //! ListObjectsV2 and ListObjects: one page of a bucket listing and its answer as the gateway's
 //! output types hold it.
 //!
-//! Responsible for: reading the page (plain, table-isolated or merged with an on-demand migration
-//! source) and building the answer from the stored values, raw.
+//! Responsible for: reading the page (plain, table-isolated, merged with an on-demand migration
+//! source, or merged with external mounts) and building the answer from the stored values, raw.
 //! NOT responsible for: `encoding-type=url` and the `max-keys` ceiling (the edge that writes the
 //! answer: the gateway under its RustFS profile, the legacy edge in `storage/legacy_edge`), the
 //! authorization and its table snapshot (`storage/access_owned/listing_multipart.rs`), or the
 //! `?metadata=true` listings (`listing.rs`).
-//! Upstream: both S3 edges. Downstream: the store, `bucket_list_through`, `table_list_isolation`.
+//! Upstream: both S3 edges. Downstream: the store, `bucket_list_through`, `bucket_external_mount_list`,
+//! `table_list_isolation`.
 
 use super::*;
+use crate::app::bucket_external_mount_list;
 use crate::app::storage_api::bucket_usecase::contract::list::ListOperations as _;
+use crate::external_mount::ExternalMountSys;
 use rustfs_gateway_types::OpaqueString;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 
@@ -131,6 +134,10 @@ impl DefaultBucketUsecase {
             }
         }
 
+        if let Some(page) = external_mount_page(&store, envelope, request, incl_deleted, table_list_access.is_some()).await {
+            return page;
+        }
+
         // The on-demand migration envelope is decoded whether or not this bucket still merges: a
         // token handed out under `list_through` must keep paginating after the policy is turned
         // off (rustfs/backlog#2164).
@@ -225,6 +232,47 @@ impl DefaultBucketUsecase {
             }
         })
     }
+}
+
+/// One page of a listing that touches an external mount point, or `None` for
+/// the ordinary path: the bucket has no mounts, the prefix touches none of
+/// them, the listing is a protected table listing, or the request carries the
+/// anti-loop marker and must be answered from local state.
+async fn external_mount_page(
+    store: &Arc<ECStore>,
+    envelope: &RequestEnvelope,
+    request: &PageRequest,
+    incl_deleted: bool,
+    table_listing: bool,
+) -> Option<S3Result<Page>> {
+    if table_listing || get_header(envelope.headers(), rustfs_utils::http::SUFFIX_SOURCE_PROXY_REQUEST).is_some() {
+        return None;
+    }
+    let table = ExternalMountSys::get().table(&request.bucket)?;
+    match store.bucket_incarnation_id(&request.bucket).await {
+        Ok(current) if current == table.incarnation_id() => {}
+        // The table belongs to an earlier bucket of this name; the current one
+        // is listed as an ordinary bucket until its own metadata is published.
+        Ok(_) => return None,
+        Err(err) => return Some(Err(ApiError::from(err).into())),
+    }
+    let params = &request.params;
+    let listed = bucket_external_mount_list::list_with_mounts(
+        store,
+        &table,
+        bucket_external_mount_list::MountListRequest {
+            bucket: &request.bucket,
+            params,
+            cursor: params.decoded_continuation_token.as_deref(),
+            fetch_owner: request.fetch_owner,
+            incl_deleted,
+        },
+    )
+    .await?;
+    Some(listed.map(|info| Page {
+        info,
+        source_left_out: false,
+    }))
 }
 
 /// The ListObjectsV2 answer for one page the store returned.

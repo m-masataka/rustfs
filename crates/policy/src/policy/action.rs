@@ -628,6 +628,12 @@ pub enum AdminAction {
     /// Read a bucket's on-demand migration configuration and status.
     #[strum(serialize = "admin:GetBucketOnDemandMigration")]
     GetBucketOnDemandMigrationAction,
+    /// Configure, validate or clear a bucket's read-only external mounts.
+    #[strum(serialize = "admin:SetBucketExternalMount")]
+    SetBucketExternalMountAction,
+    /// Read a bucket's external mount table.
+    #[strum(serialize = "admin:GetBucketExternalMount")]
+    GetBucketExternalMountAction,
     #[strum(serialize = "admin:GetMetrics")]
     GetMetricsAction,
     #[strum(serialize = "admin:ReplicationDiff")]
@@ -830,6 +836,8 @@ impl AdminAction {
                 | AdminAction::GetBucketTargetAction
                 | AdminAction::SetBucketOnDemandMigrationAction
                 | AdminAction::GetBucketOnDemandMigrationAction
+                | AdminAction::SetBucketExternalMountAction
+                | AdminAction::GetBucketExternalMountAction
                 | AdminAction::GetMetricsAction
                 | AdminAction::ReplicationDiff
                 | AdminAction::GetReplicationMetricsAction
@@ -1107,6 +1115,19 @@ mod tests {
         assert_eq!(action, AdminAction::RecoverOrphanedBucketAction);
         assert!(action.is_valid());
         assert_eq!(<&str>::from(action), "admin:RecoverOrphanedBucket");
+    }
+
+    #[test]
+    fn test_bucket_external_mount_admin_actions_are_valid() {
+        for (wire, action) in [
+            ("admin:SetBucketExternalMount", AdminAction::SetBucketExternalMountAction),
+            ("admin:GetBucketExternalMount", AdminAction::GetBucketExternalMountAction),
+        ] {
+            let parsed = AdminAction::try_from(wire).expect("parse external mount action");
+            assert_eq!(parsed, action);
+            assert!(parsed.is_valid());
+            assert_eq!(<&str>::from(parsed), wire);
+        }
     }
 
     #[test]

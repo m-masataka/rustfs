@@ -436,9 +436,12 @@ fn can_take_owner_read_fast_path<R: AuthorizationRequest + ?Sized>(
         return false;
     }
     let bucket = req_info.bucket.as_deref().unwrap_or_default();
+    let object = req_info.object.as_deref().unwrap_or_default();
     !bucket.is_empty()
         && !is_reserved_meta_bucket(bucket)
         && !bucket.starts_with(crate::storage::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX)
+        // A staged part below a mount point must reach the mount's write refusal.
+        && !external_mount_refuses_object_mutation(bucket, object, action)
 }
 
 async fn try_owner_read_fast_path<R: AuthorizationRequest + ?Sized>(req: &R) -> S3Result<bool> {
@@ -518,6 +521,40 @@ async fn is_allowed_by_bucket_policy(
     cached.as_mut().expect("loaded above").is_allowed(store, args).await
 }
 
+/// Whether `action` mutates an object below one of `bucket`'s external mount
+/// points. A mount is a read-only view of its source, so no principal (the
+/// owner included) may write, tag, lock, restore, replicate or delete there.
+fn external_mount_refuses_object_mutation(bucket: &str, object: &str, action: Action) -> bool {
+    is_object_mutation(action)
+        && crate::external_mount::ExternalMountSys::get()
+            .mount_for_key(bucket, object)
+            .is_some()
+}
+
+fn is_object_mutation(action: Action) -> bool {
+    matches!(
+        action,
+        Action::S3Action(
+            S3Action::PutObjectAction
+                | S3Action::PutObjectAclAction
+                | S3Action::PutObjectTaggingAction
+                | S3Action::PutObjectVersionTaggingAction
+                | S3Action::DeleteObjectTaggingAction
+                | S3Action::DeleteObjectVersionTaggingAction
+                | S3Action::PutObjectRetentionAction
+                | S3Action::PutObjectLegalHoldAction
+                | S3Action::DeleteObjectAction
+                | S3Action::DeleteObjectVersionAction
+                | S3Action::ForceDeleteObjectAction
+                | S3Action::RestoreObjectAction
+                | S3Action::ReplicateObjectAction
+                | S3Action::ReplicateDeleteAction
+                | S3Action::ReplicateTagsAction
+                | S3Action::PutObjectFanOutAction
+        )
+    )
+}
+
 async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
     req: &mut R,
     facts: &AuthzFacts,
@@ -553,6 +590,10 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
 
     if bucket.starts_with(crate::storage::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX) {
         return Err(denial.deny(req, "managed_bucket_requires_managed_access", action));
+    }
+
+    if external_mount_refuses_object_mutation(bucket.as_str(), object.as_str(), action) {
+        return Err(denial.deny(req, "external_mount_read_only", action));
     }
 
     let store = request_object_store(req)?;

@@ -18,9 +18,10 @@
 //! [`OnDemandMigrationConfig`] into a live [`BucketOdmState`]: a
 //! [`SourceClient`], a circuit breaker, a negative cache, a per-key
 //! singleflight table, a pull concurrency limit and counters. Its lifecycle
-//! follows the bucket metadata cache through the publish hook registered in
-//! [`BUCKET_CONFIG_PUBLISH_HOOK`]; the hook fires on every cache install
-//! path (initial load, admin update, peer reload, refresh loop, lazy load).
+//! follows the bucket metadata cache through the bucket-config publish hook
+//! (see [`OnDemandMigrationSys::on_config_published`]); the hook fires on
+//! every cache install path (initial load, admin update, peer reload, refresh
+//! loop, lazy load).
 //!
 //! Change detection compares the config by value (`PartialEq`) rather than
 //! by `updated_at`. The bucket incarnation is part of this comparison:
@@ -49,10 +50,10 @@ use super::source_client::{
     SourceTimeouts,
 };
 use super::stats::{GaugeGuard, OdmStats, OdmStatsSnapshot, PullFailureReason};
+use super::storage_api::BUCKET_ON_DEMAND_MIGRATION_CONFIG;
 use super::storage_api::remote_s3_client::{
     PathStyle as ClientPathStyle, RemoteCredentials, RemoteS3ClientError, RemoteS3RetryPolicy,
 };
-use super::storage_api::{BUCKET_CONFIG_PUBLISH_HOOK, BUCKET_ON_DEMAND_MIGRATION_CONFIG};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -304,6 +305,14 @@ impl fmt::Debug for BucketOdmState {
 }
 
 impl BucketOdmState {
+    /// A state that only reads the source: no write-back, so neither the
+    /// inline commit nor the pull queue can run for it. External mounts use
+    /// this to share the source client, breaker and negative cache without
+    /// ever storing an object locally.
+    pub async fn build_read_only(bucket: &str, config: &OnDemandMigrationConfig, incarnation_id: uuid::Uuid) -> Arc<Self> {
+        Self::build(bucket, config, incarnation_id, Arc::default(), None).await
+    }
+
     async fn build(
         bucket: &str,
         config: &OnDemandMigrationConfig,
@@ -746,16 +755,18 @@ impl OnDemandMigrationSys {
         self.write_back.read().clone()
     }
 
-    /// Registers `publish` as the bucket-metadata publish hook. Returns
-    /// `false` when a hook was already registered.
-    pub fn register_config_hook(&'static self) -> bool {
-        BUCKET_CONFIG_PUBLISH_HOOK
-            .set(Box::new(move |bucket, config_file, stored| {
-                if config_file == BUCKET_ON_DEMAND_MIGRATION_CONFIG {
-                    self.publish_stored(bucket, stored.map(|(bytes, _, incarnation)| (bytes, incarnation)));
-                }
-            }))
-            .is_ok()
+    /// Bucket-metadata publish hook entry: applies the on-demand migration
+    /// config and ignores every other config file. The hook itself is
+    /// registered once at startup for every application-owned config.
+    pub fn on_config_published(
+        &'static self,
+        bucket: &str,
+        config_file: &str,
+        stored: Option<(&[u8], OffsetDateTime, uuid::Uuid)>,
+    ) {
+        if config_file == BUCKET_ON_DEMAND_MIGRATION_CONFIG {
+            self.publish_stored(bucket, stored.map(|(bytes, _, incarnation)| (bytes, incarnation)));
+        }
     }
 
     /// Corrupt persisted bytes withdraw state synchronously, just like deletion.

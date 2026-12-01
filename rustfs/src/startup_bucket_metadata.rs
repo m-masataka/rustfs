@@ -13,11 +13,12 @@
 // limitations under the License.
 
 use crate::app::object::OnDemandMigrationWriteBack;
+use crate::external_mount::ExternalMountSys;
 use crate::module_switches::{on_demand_migration_enabled_from_env, set_on_demand_migration_module_enabled};
 use crate::on_demand_migration::OnDemandMigrationSys;
 use crate::storage_api::startup::bucket_metadata::{
-    ECStore, Error as StorageError, Result as StorageResult, get_global_replication_pool, init_bucket_metadata_sys,
-    reconcile_bucket_resync_target_intents, try_migrate_bucket_metadata, try_migrate_iam_config,
+    BUCKET_CONFIG_PUBLISH_HOOK, ECStore, Error as StorageError, Result as StorageResult, get_global_replication_pool,
+    init_bucket_metadata_sys, reconcile_bucket_resync_target_intents, try_migrate_bucket_metadata, try_migrate_iam_config,
 };
 use std::{
     future::Future,
@@ -155,9 +156,10 @@ fn metadata_startup_error_is_retryable(error: &IoError) -> bool {
 
 /// Publishes the on-demand migration module switch, installs the app-layer
 /// write-back the pull pipeline stores objects with (rustfs/backlog#2153),
-/// and registers the runtime's config hook before bucket metadata is
+/// and registers the shared bucket-config hook before bucket metadata is
 /// loaded, so every cache install path (initial load included) reaches
-/// `OnDemandMigrationSys` with a usable write-back (rustfs/backlog#2152).
+/// `OnDemandMigrationSys` with a usable write-back (rustfs/backlog#2152) and
+/// `ExternalMountSys` with the bucket's mount table.
 /// Idempotent across embedded and server startups.
 fn init_on_demand_migration_runtime() {
     crate::on_demand_migration::register_metrics();
@@ -166,7 +168,7 @@ fn init_on_demand_migration_runtime() {
     let sys = OnDemandMigrationSys::get();
     sys.set_module_enabled(enabled);
     sys.set_write_back(Arc::new(OnDemandMigrationWriteBack::new()));
-    let hook_registered = sys.register_config_hook();
+    let hook_registered = register_bucket_config_publish_hook();
     tracing::info!(
         event = EVENT_ON_DEMAND_MIGRATION_RUNTIME_INITIALIZED,
         component = LOG_COMPONENT_STARTUP_BUCKET_METADATA,
@@ -175,6 +177,18 @@ fn init_on_demand_migration_runtime() {
         hook_registered,
         "On-demand migration runtime initialized"
     );
+}
+
+/// One process-wide hook hands every application-owned bucket config to the
+/// runtime that owns it; each runtime ignores the other config files.
+/// Returns `false` when a hook was already registered.
+fn register_bucket_config_publish_hook() -> bool {
+    BUCKET_CONFIG_PUBLISH_HOOK
+        .set(Box::new(|bucket, config_file, stored| {
+            OnDemandMigrationSys::get().on_config_published(bucket, config_file, stored);
+            ExternalMountSys::get().on_config_published(bucket, config_file, stored);
+        }))
+        .is_ok()
 }
 
 fn spawn_bucket_resync_startup_reconcile(buckets: Vec<String>, ctx: CancellationToken, init_resync_after_reconcile: bool) {

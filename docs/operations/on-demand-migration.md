@@ -53,6 +53,7 @@ For rollback, turn v2 issuance off, but choose framing for the readers being res
 | Bucket replication (`docs/operations/replication-check.md`) | Outbound push to a target | Every new write, continuously | Local; the target is a copy | You want an ongoing copy of local writes elsewhere |
 | Site replication | Bidirectional, cluster-wide | Buckets, IAM, policies, objects | Every peer is authoritative | You want two RustFS deployments to converge |
 | Tiering / ILM (`docs/operations/tier-ilm-debugging.md`) | Outbound push to a warm backend, transparent read-back | Cold local objects, by lifecycle rule | Local metadata, remote data | You want to reduce local capacity for cold data you already own |
+| External mount ([external-mounts.md](external-mounts.md)) | Inbound proxy to a foreign S3 bucket | Nothing — every read below a mount point is answered by the source | The source, permanently | You keep data in another store for good and want it readable through RustFS; a bucket has either mounts or a migration source, never both |
 | Replication read-proxy | Inbound proxy to a replication target | Nothing — it only proxies the response | The target | An active-active pair has a replication lag window; this runs *before* ODM on a miss and never stores anything |
 
 The order on a GET miss is fixed: local read → replication read-proxy → on-demand migration. ODM is consulted last because it is the expensive, authoritative-external answer.

@@ -395,6 +395,8 @@ pub const BUCKET_TABLE_CONFIG: &str = "table-bucket.json";
 pub const BUCKET_DURABILITY_CONFIG: &str = "durability.json";
 pub const BUCKET_ETAG_CONFIG: &str = "etag.json";
 pub const BUCKET_ON_DEMAND_MIGRATION_CONFIG: &str = "on-demand-migration.json";
+/// Read-only external S3 mounts of the bucket namespace; opaque JSON owned by the application.
+pub const BUCKET_EXTERNAL_MOUNTS_CONFIG: &str = "external-mounts.json";
 pub const BUCKET_TABLE_RESERVED_PREFIX: &str = ".rustfs-table";
 pub const BUCKET_TABLE_CATALOG_META_PREFIX: &str = "s3tables/catalog";
 pub const BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX: &str = "table-buckets";
@@ -623,6 +625,7 @@ pub struct BucketMetadata {
     pub durability_config_json: Vec<u8>,
     pub on_demand_migration_config_json: Vec<u8>,
     pub etag_config_json: Vec<u8>,
+    pub external_mounts_config_json: Vec<u8>,
 
     pub policy_config_updated_at: OffsetDateTime,
     pub object_lock_config_updated_at: OffsetDateTime,
@@ -646,6 +649,7 @@ pub struct BucketMetadata {
     pub durability_config_updated_at: OffsetDateTime,
     pub on_demand_migration_config_updated_at: OffsetDateTime,
     pub etag_config_updated_at: OffsetDateTime,
+    pub external_mounts_config_updated_at: OffsetDateTime,
 
     pub new_field_updated_at: OffsetDateTime,
 
@@ -702,6 +706,7 @@ impl Default for BucketMetadata {
             durability_config_json: Default::default(),
             on_demand_migration_config_json: Default::default(),
             etag_config_json: Default::default(),
+            external_mounts_config_json: Default::default(),
             policy_config_updated_at: OffsetDateTime::UNIX_EPOCH,
             object_lock_config_updated_at: OffsetDateTime::UNIX_EPOCH,
             encryption_config_updated_at: OffsetDateTime::UNIX_EPOCH,
@@ -724,6 +729,7 @@ impl Default for BucketMetadata {
             durability_config_updated_at: OffsetDateTime::UNIX_EPOCH,
             on_demand_migration_config_updated_at: OffsetDateTime::UNIX_EPOCH,
             etag_config_updated_at: OffsetDateTime::UNIX_EPOCH,
+            external_mounts_config_updated_at: OffsetDateTime::UNIX_EPOCH,
             new_field_updated_at: OffsetDateTime::UNIX_EPOCH,
             policy_config: Default::default(),
             notification_config: Default::default(),
@@ -1054,6 +1060,7 @@ impl BucketMetadata {
             || !self.object_lock_config_xml.is_empty()
             || !self.versioning_config_xml.is_empty()
             || !self.on_demand_migration_config_json.is_empty()
+            || !self.external_mounts_config_json.is_empty()
             || !self.replication_config_xml.is_empty()
             || !self.lifecycle_config_xml.is_empty()
             || !self.bucket_targets_config_json.is_empty()
@@ -1106,6 +1113,13 @@ impl BucketMetadata {
             self.on_demand_migration_config_json.as_slice(),
             self.on_demand_migration_config_updated_at,
         ))
+    }
+
+    /// Opaque external-mount table with its persisted update time. Empty bytes
+    /// mean absent or cleared; decoding belongs to the consumer.
+    pub fn external_mounts_config(&self) -> Option<(&[u8], OffsetDateTime)> {
+        (!self.external_mounts_config_json.is_empty())
+            .then_some((self.external_mounts_config_json.as_slice(), self.external_mounts_config_updated_at))
     }
 
     /// Parsed per-bucket durability override, if a valid one is stored.
@@ -1226,6 +1240,7 @@ impl BucketMetadata {
                     self.on_demand_migration_config_json = read_msgp_bin(rd)?
                 }
                 "EtagConfigJSON" | "EtagConfigJson" => self.etag_config_json = read_msgp_bin(rd)?,
+                "ExternalMountsConfigJSON" | "ExternalMountsConfigJson" => self.external_mounts_config_json = read_msgp_bin(rd)?,
                 "CorsConfigUpdatedAt" => self.cors_config_updated_at = read_msgp_time_value(rd)?,
                 "LoggingConfigUpdatedAt" => self.logging_config_updated_at = read_msgp_time_value(rd)?,
                 "WebsiteConfigUpdatedAt" => self.website_config_updated_at = read_msgp_time_value(rd)?,
@@ -1237,6 +1252,7 @@ impl BucketMetadata {
                 "DurabilityConfigUpdatedAt" => self.durability_config_updated_at = read_msgp_time_value(rd)?,
                 "OnDemandMigrationConfigUpdatedAt" => self.on_demand_migration_config_updated_at = read_msgp_time_value(rd)?,
                 "EtagConfigUpdatedAt" => self.etag_config_updated_at = read_msgp_time_value(rd)?,
+                "ExternalMountsConfigUpdatedAt" => self.external_mounts_config_updated_at = read_msgp_time_value(rd)?,
                 "BucketCreationCommitted" => {
                     self.bucket_creation_committed = read_msgp_bool(rd)?;
                     self.bucket_creation_commit_record_present = true;
@@ -1255,8 +1271,15 @@ impl BucketMetadata {
     pub fn encode_to<W: Write>(&self, wr: &mut W) -> Result<()> {
         // Preserve the absence of a legacy commit record across config rewrites.
         let commit_record_present = self.bucket_creation_commit_record_present || self.bucket_creation_committed;
-        // Map size: MinIO fields (25) + RustFS extensions (23) + optional commit record.
-        let map_len: u32 = 48 + u32::from(commit_record_present) + u32::from(!self.bucket_identity_config_json.is_empty());
+        // An absent mount table is not written, so a bucket without mounts encodes as before and
+        // older readers see no new keys.
+        let external_mounts_present = !self.external_mounts_config_json.is_empty();
+        // Map size: MinIO fields (25) + RustFS extensions (23) + optional commit record, identity
+        // config and external-mount pair.
+        let map_len: u32 = 48
+            + u32::from(commit_record_present)
+            + u32::from(!self.bucket_identity_config_json.is_empty())
+            + 2 * u32::from(external_mounts_present);
         rmp::encode::write_map_len(wr, map_len)?;
 
         // MinIO field order (same as Go struct)
@@ -1343,6 +1366,11 @@ impl BucketMetadata {
         write_msgp_time(wr, self.on_demand_migration_config_updated_at)?;
         rmp::encode::write_str(wr, "EtagConfigUpdatedAt")?;
         write_msgp_time(wr, self.etag_config_updated_at)?;
+        if external_mounts_present {
+            write_bin_field(wr, "ExternalMountsConfigJSON", &self.external_mounts_config_json)?;
+            rmp::encode::write_str(wr, "ExternalMountsConfigUpdatedAt")?;
+            write_msgp_time(wr, self.external_mounts_config_updated_at)?;
+        }
         if commit_record_present {
             rmp::encode::write_str(wr, "BucketCreationCommitted")?;
             rmp::encode::write_bool(wr, self.bucket_creation_committed)?;
@@ -1455,6 +1483,9 @@ impl BucketMetadata {
         if self.etag_config_updated_at == OffsetDateTime::UNIX_EPOCH {
             self.etag_config_updated_at = self.created
         }
+        if self.external_mounts_config_updated_at == OffsetDateTime::UNIX_EPOCH {
+            self.external_mounts_config_updated_at = self.created
+        }
     }
 
     /// Replace one config payload and stamp its `*_config_updated_at` with the
@@ -1489,6 +1520,7 @@ impl BucketMetadata {
                     | BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG
                     | BUCKET_TABLE_CONFIG
                     | BUCKET_ON_DEMAND_MIGRATION_CONFIG
+                    | BUCKET_EXTERNAL_MOUNTS_CONFIG
                     | BUCKET_REPLICATION_CONFIG
                     | BUCKET_TARGETS_FILE
                     | BUCKET_LIFECYCLE_CONFIG
@@ -1638,6 +1670,10 @@ impl BucketMetadata {
             BUCKET_ETAG_CONFIG => {
                 self.etag_config_json = data;
                 self.etag_config_updated_at = updated;
+            }
+            BUCKET_EXTERNAL_MOUNTS_CONFIG => {
+                self.external_mounts_config_json = data;
+                self.external_mounts_config_updated_at = updated;
             }
             _ => return Err(Error::other(format!("config file not found : {config_file}"))),
         }
@@ -3109,6 +3145,32 @@ mod test {
     /// rustfs/backlog#2148: a `.metadata.bin` written before the on-demand
     /// migration keys existed decodes with an empty blob and an epoch
     /// timestamp that `default_timestamps` back-fills from `created`.
+    #[test]
+    fn external_mounts_config_round_trips_and_is_omitted_when_absent() {
+        const MOUNTS_JSON: &[u8] = br#"{"version":1,"mounts":[]}"#;
+        let mut bm = BucketMetadata::new("mounted");
+        let without = bm.marshal_msg().expect("encode without mounts");
+        assert!(
+            !without.windows(b"ExternalMounts".len()).any(|w| w == b"ExternalMounts"),
+            "a bucket without mounts encodes no mount keys"
+        );
+        assert_eq!(bm.external_mounts_config(), None);
+
+        bm.update_config(BUCKET_EXTERNAL_MOUNTS_CONFIG, MOUNTS_JSON.to_vec())
+            .expect("store mount table");
+        let stamped = bm.external_mounts_config_updated_at;
+        let back = BucketMetadata::unmarshal(&bm.marshal_msg().expect("encode with mounts")).expect("decode");
+        assert_eq!(back.external_mounts_config_json, MOUNTS_JSON);
+        assert_eq!(back.external_mounts_config_updated_at.unix_timestamp(), stamped.unix_timestamp());
+        assert_eq!(back.on_demand_migration_config_json, bm.on_demand_migration_config_json);
+
+        bm.update_config(BUCKET_EXTERNAL_MOUNTS_CONFIG, Vec::new())
+            .expect("clear mount table");
+        assert_eq!(bm.external_mounts_config(), None);
+        let cleared = BucketMetadata::unmarshal(&bm.marshal_msg().expect("encode cleared")).expect("decode cleared");
+        assert!(cleared.external_mounts_config_json.is_empty());
+    }
+
     #[test]
     fn on_demand_migration_config_absent_in_legacy_blob_defaults_to_created() {
         let blob = decode_hex(include_str!("../../tests/fixtures/minio/bucket_metadata.blob.hex"));

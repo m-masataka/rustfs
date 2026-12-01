@@ -1159,6 +1159,42 @@ pub(crate) fn odm_state_error_class(error: &OdmStateError) -> &'static str {
     }
 }
 
+/// Request-level rules for a GET or HEAD below an external mount point,
+/// checked before the source is consulted. A mount has no versions and no
+/// part layout of its own; a policy condition on existing object tags cannot
+/// be evaluated against a source object, so it fails closed; and a table
+/// published for an earlier bucket of the same name must not serve the
+/// current one.
+pub(crate) async fn external_mount_read_gate(
+    envelope: &RequestEnvelope,
+    store: &ECStore,
+    bucket: &str,
+    mount: &crate::external_mount::MountState,
+    opts: &ObjectOptions,
+    part_number: Option<usize>,
+) -> S3Result<()> {
+    if opts.version_id.is_some() {
+        return Err(S3Error::with_message(
+            S3ErrorCode::NoSuchVersion,
+            "objects under an external mount point have no versions",
+        ));
+    }
+    if part_number.is_some() {
+        return Err(S3Error::with_message(
+            S3ErrorCode::NotImplemented,
+            "partNumber reads are not supported under an external mount point",
+        ));
+    }
+    if envelope.object_tag_conditions().is_some() {
+        return Err(S3Error::from(ApiError::access_denied()));
+    }
+    match store.bucket_incarnation_id(bucket).await {
+        Ok(current) if current == mount.incarnation_id() => Ok(()),
+        Ok(_) => Err(S3Error::with_default_message(S3ErrorCode::NoSuchKey)),
+        Err(err) => Err(ApiError::from(err).into()),
+    }
+}
+
 pub(crate) fn mark_on_demand_migration_response(headers: &mut HeaderMap) {
     headers.insert(ON_DEMAND_MIGRATION_HEADER, ON_DEMAND_MIGRATION_SOURCE);
 }

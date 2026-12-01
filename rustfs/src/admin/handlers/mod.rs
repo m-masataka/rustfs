@@ -28,6 +28,7 @@ pub mod durability;
 pub mod etag;
 pub mod event;
 pub mod extensions;
+pub mod external_mount;
 pub mod gateway_key_inventory;
 pub mod group;
 pub mod heal;
@@ -182,6 +183,9 @@ mod tests {
         let _get_on_demand_migration = on_demand_migration::GetBucketOnDemandMigrationHandler {};
         let _delete_on_demand_migration = on_demand_migration::DeleteBucketOnDemandMigrationHandler {};
         let _on_demand_migration_status = on_demand_migration::GetBucketOnDemandMigrationStatusHandler {};
+        let _set_external_mount = external_mount::SetBucketExternalMountHandler {};
+        let _get_external_mount = external_mount::GetBucketExternalMountHandler {};
+        let _delete_external_mount = external_mount::DeleteBucketExternalMountHandler {};
         let _list_plugin_instances = plugins_instances::ListPluginInstancesHandler {};
         let _get_plugin_instance = plugins_instances::GetPluginInstanceHandler {};
         let _put_plugin_instance = plugins_instances::PutPluginInstanceHandler {};
