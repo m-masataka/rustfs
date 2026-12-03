@@ -118,8 +118,9 @@ mod persisted_metadata_keys_tests;
 #[cfg(test)]
 pub(crate) use body_cache_hook::clear_get_object_body_cache_hook;
 pub use body_cache_hook::{
-    GetObjectBodyCacheHook, GetObjectBodyCacheHookLookup, get_object_body_cache_plaintext_len, lookup_get_object_body_cache_hook,
-    register_get_object_body_cache_hook, unregister_get_object_body_cache_hook,
+    GetObjectBodyCacheHook, GetObjectBodyCacheHookLookup, GetObjectBodyCacheRangeWindow, get_object_body_cache_plaintext_len,
+    get_object_body_cache_range_window, lookup_get_object_body_cache_hook, register_get_object_body_cache_hook,
+    unregister_get_object_body_cache_hook,
 };
 pub(crate) use body_cache_hook::{
     get_object_body_cache_hook, get_object_body_cache_hook_suppressed, without_get_object_body_cache_hook,

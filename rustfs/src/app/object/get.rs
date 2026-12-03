@@ -2945,6 +2945,52 @@ impl DefaultObjectUsecase {
         }
     }
 
+    /// Looks up the resident full-object body that a ranged GET can be sliced
+    /// from. The plan and the hook probe are built for the WHOLE object (no
+    /// range), so the cache key, identity validation and length check are the
+    /// ones a full-object GET uses; only a body of exactly `window.total_len`
+    /// bytes is returned. A miss is never filled from a ranged request.
+    async fn lookup_get_object_body_cache_for_range(
+        cache_adapter: &Arc<ObjectDataCacheAdapter>,
+        bucket: &str,
+        key: &str,
+        opts: &ObjectOptions,
+        info: &ObjectInfo,
+        window: GetObjectBodyCacheRangeWindow,
+    ) -> Option<Bytes> {
+        let cache_plan = build_get_object_body_cache_plan(
+            cache_adapter,
+            GetObjectBodyCacheRequest {
+                bucket,
+                key,
+                info,
+                response_content_length: window.total_len,
+                has_range: false,
+                part_number: None,
+                encryption_applied: info.is_encrypted(),
+            },
+        );
+        let body = match lookup_preplanned_get_object_body_cache_hook(
+            Arc::clone(cache_adapter),
+            cache_plan.clone(),
+            bucket,
+            key,
+            &None,
+            opts,
+            info,
+        )
+        .await
+        {
+            GetObjectBodyCacheHookLookup::Hit(body) => body,
+            GetObjectBodyCacheHookLookup::Absent => match lookup_get_object_body_cache_hit(cache_adapter, &cache_plan).await {
+                GetObjectBodyCacheLookup::Hit(body) => body,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        (i64::try_from(body.len()).ok() == Some(window.total_len)).then_some(body)
+    }
+
     fn get_object_io_planning_without_disk(manager: &ConcurrencyManager) -> GetObjectIoPlanning {
         let queue_status = manager.io_queue_status();
         let queue_snapshot = GetObjectQueueSnapshot::from_available_permits(
@@ -3197,6 +3243,52 @@ impl DefaultObjectUsecase {
             // Preconditions, cache planning, and the authoritative hook lookup all
             // run against one namespace-locked metadata snapshot. Cacheable misses
             // release both the lock and short admission before joining cold fill.
+            if rs.is_some() {
+                // A ranged GET never fills and never joins cold fill: it is
+                // served from a resident full-object body or falls through to
+                // the normal ranged read.
+                if part_number.is_some() {
+                    break 'snapshot;
+                }
+                #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                if rdma_token.is_some() {
+                    break 'snapshot;
+                }
+                let Some(window) = get_object_body_cache_range_window(&rs, opts, info) else {
+                    break 'snapshot;
+                };
+                let Some(body) =
+                    Self::lookup_get_object_body_cache_for_range(&cache_adapter, bucket, key, opts, info, window).await
+                else {
+                    break 'snapshot;
+                };
+                drop(metadata_admission.take());
+                let info = prepared
+                    .take()
+                    .ok_or_else(|| s3_error!(InternalError, "prepared cache-hit reader is unavailable"))?
+                    .into_object_info();
+                let reader = GetObjectReader::from_cache_body_range(info, body, window).map_err(ApiError::from)?;
+                let read_setup = Self::finish_get_object_read(
+                    envelope,
+                    input,
+                    manager,
+                    bucket,
+                    key,
+                    rs,
+                    part_number,
+                    read_start,
+                    reader,
+                    true,
+                    read_principal.as_ref(),
+                )
+                .await?;
+                return Ok(GetObjectPreparedRead {
+                    io_planning: Self::get_object_io_planning_without_disk(manager),
+                    read_setup,
+                    #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
+                    rdma_sink: None,
+                });
+            }
             let Some(response_content_length) = get_object_body_cache_plaintext_len(&rs, opts, info) else {
                 break 'snapshot;
             };
@@ -7071,6 +7163,140 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("detached fill did not populate the cache within the timeout");
+    }
+
+    fn ranged_lookup_adapter() -> Arc<crate::app::object_data_cache::ObjectDataCacheAdapter> {
+        Arc::new(
+            crate::app::object_data_cache::ObjectDataCacheAdapter::new(rustfs_object_data_cache::ObjectDataCacheConfig {
+                mode: rustfs_object_data_cache::ObjectDataCacheMode::FillBufferedOnly,
+                max_bytes: 8_388_608,
+                // Fill must not depend on the live memory reading (host vs container).
+                min_free_memory_percent: 0,
+                ..rustfs_object_data_cache::ObjectDataCacheConfig::default()
+            })
+            .expect("fill-enabled cache adapter should initialize"),
+        )
+    }
+
+    async fn fill_full_object_body(
+        adapter: &crate::app::object_data_cache::ObjectDataCacheAdapter,
+        info: &ObjectInfo,
+        bucket: &str,
+        key: &str,
+        body: &Bytes,
+    ) {
+        let plan = build_get_object_body_cache_plan(
+            adapter,
+            GetObjectBodyCacheRequest {
+                bucket,
+                key,
+                info,
+                response_content_length: info.size,
+                has_range: false,
+                part_number: None,
+                encryption_applied: false,
+            },
+        );
+        let _ = fill_get_object_body_cache_from_buffered_body(adapter, &plan, body).await;
+        wait_for_cache_hit(adapter, bucket, key, "etag", u64::try_from(info.size).expect("size")).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ranged_lookup_returns_resident_full_body_for_slicing() {
+        let adapter = ranged_lookup_adapter();
+        let info = ObjectInfo {
+            size: 11,
+            etag: Some("etag".to_string()),
+            ..Default::default()
+        };
+        let body = Bytes::from_static(b"hello world");
+        fill_full_object_body(&adapter, &info, "test-bucket", "ranged-object", &body).await;
+
+        let window = GetObjectBodyCacheRangeWindow {
+            total_len: 11,
+            offset: 6,
+            length: 5,
+        };
+        let full = DefaultObjectUsecase::lookup_get_object_body_cache_for_range(
+            &adapter,
+            "test-bucket",
+            "ranged-object",
+            &ObjectOptions::default(),
+            &info,
+            window,
+        )
+        .await
+        .expect("resident full-object body must be found for a ranged GET");
+        assert_eq!(full, body);
+
+        let reader = GetObjectReader::from_cache_body_range(info, full, window).expect("window fits");
+        assert!(reader.is_cache_hook_served());
+        assert_eq!(reader.object_info.size, 11);
+        assert_eq!(reader.buffered_body.as_deref(), Some(&b"world"[..]));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ranged_lookup_misses_without_filling() {
+        let adapter = ranged_lookup_adapter();
+        let info = ObjectInfo {
+            size: 11,
+            etag: Some("etag".to_string()),
+            ..Default::default()
+        };
+        let window = GetObjectBodyCacheRangeWindow {
+            total_len: 11,
+            offset: 0,
+            length: 5,
+        };
+        for _ in 0..2 {
+            assert!(
+                DefaultObjectUsecase::lookup_get_object_body_cache_for_range(
+                    &adapter,
+                    "test-bucket",
+                    "never-filled",
+                    &ObjectOptions::default(),
+                    &info,
+                    window,
+                )
+                .await
+                .is_none(),
+                "a ranged miss must not populate the cache"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ranged_lookup_rejects_body_of_another_length() {
+        let adapter = ranged_lookup_adapter();
+        let info = ObjectInfo {
+            size: 11,
+            etag: Some("etag".to_string()),
+            ..Default::default()
+        };
+        fill_full_object_body(&adapter, &info, "test-bucket", "sized-object", &Bytes::from_static(b"hello world")).await;
+
+        // The window was resolved against a different plaintext length than the
+        // resident body: never slice it.
+        let window = GetObjectBodyCacheRangeWindow {
+            total_len: 12,
+            offset: 0,
+            length: 5,
+        };
+        assert!(
+            DefaultObjectUsecase::lookup_get_object_body_cache_for_range(
+                &adapter,
+                "test-bucket",
+                "sized-object",
+                &ObjectOptions::default(),
+                &info,
+                window,
+            )
+            .await
+            .is_none()
+        );
     }
 
     struct ReadProbeReader {

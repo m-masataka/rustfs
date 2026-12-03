@@ -523,6 +523,40 @@ impl GetObjectReader {
         })
     }
 
+    /// Builds a ranged reader by slicing a cached full-object body.
+    ///
+    /// Mirrors what the normal `ReadPlan` publishes for a ranged plain or
+    /// compressed read: `object_info.size` is the complete plaintext length
+    /// (the caller derives `Content-Range` and `Content-Length` from it and the
+    /// range), while the stream and `buffered_body` carry only the window.
+    /// `Bytes::slice` shares the cached allocation, so no body copy is made.
+    pub fn from_cache_body_range(
+        mut object_info: ObjectInfo,
+        full_body: Bytes,
+        window: super::GetObjectBodyCacheRangeWindow,
+    ) -> Result<Self> {
+        if i64::try_from(full_body.len()).ok() != Some(window.total_len) {
+            return Err(Error::other(format!(
+                "cached GET body length {} does not match plaintext length {}",
+                full_body.len(),
+                window.total_len
+            )));
+        }
+        let end = window
+            .offset
+            .checked_add(window.length)
+            .filter(|end| *end <= full_body.len())
+            .ok_or_else(|| Error::other("cached GET range window exceeds the cached body"))?;
+        let body = full_body.slice(window.offset..end);
+        object_info.size = window.total_len;
+        Ok(Self {
+            stream: Box::new(std::io::Cursor::new(body.clone())),
+            object_info,
+            buffered_body: Some(body),
+            body_source: GetObjectBodySource::HookServed,
+        })
+    }
+
     /// True when `buffered_body` is the body the cache hook served. The app
     /// layer serves it as the object-data-cache source without a second lookup.
     pub fn is_cache_hook_served(&self) -> bool {
@@ -1484,6 +1518,60 @@ mod tests {
             .await
             .expect("cache body should stream");
         assert_eq!(restored, body);
+    }
+
+    #[tokio::test]
+    async fn from_cache_body_range_slices_window_and_keeps_full_plaintext_size() {
+        let object_info = ObjectInfo {
+            size: 11,
+            actual_size: 11,
+            ..Default::default()
+        };
+        let body = Bytes::from_static(b"hello world");
+        let window = crate::object_api::GetObjectBodyCacheRangeWindow {
+            total_len: 11,
+            offset: 6,
+            length: 5,
+        };
+
+        let mut reader = GetObjectReader::from_cache_body_range(object_info, body, window).expect("window fits the cached body");
+
+        assert_eq!(reader.body_source, GetObjectBodySource::HookServed);
+        assert_eq!(reader.buffered_body.as_deref(), Some(&b"world"[..]));
+        // Same as a ranged ReadPlan read: size is the full plaintext length,
+        // the body is only the window.
+        assert_eq!(reader.object_info.size, 11);
+        let mut restored = Vec::new();
+        reader
+            .stream
+            .read_to_end(&mut restored)
+            .await
+            .expect("cache body window should stream");
+        assert_eq!(restored, b"world");
+    }
+
+    #[test]
+    fn from_cache_body_range_rejects_body_length_mismatch() {
+        let window = crate::object_api::GetObjectBodyCacheRangeWindow {
+            total_len: 12,
+            offset: 0,
+            length: 4,
+        };
+        assert!(
+            GetObjectReader::from_cache_body_range(ObjectInfo::default(), Bytes::from_static(b"hello world"), window).is_err()
+        );
+    }
+
+    #[test]
+    fn from_cache_body_range_rejects_window_past_end() {
+        let window = crate::object_api::GetObjectBodyCacheRangeWindow {
+            total_len: 11,
+            offset: 8,
+            length: 4,
+        };
+        assert!(
+            GetObjectReader::from_cache_body_range(ObjectInfo::default(), Bytes::from_static(b"hello world"), window).is_err()
+        );
     }
 
     #[tokio::test]

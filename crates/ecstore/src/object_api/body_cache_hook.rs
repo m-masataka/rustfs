@@ -98,6 +98,53 @@ pub fn get_object_body_cache_plaintext_len(
     crate::set_disk::body_cache_plaintext_len(range, opts, info)
 }
 
+/// Window of a ranged GET resolved against the object's complete plaintext.
+///
+/// A ranged GET may be served by slicing a resident full-object body only when
+/// the same read WITHOUT the range is eligible under the full-object allow-list
+/// ([`get_object_body_cache_plaintext_len`]); every exclusion of that gate
+/// (encrypted, remote, restore and data-movement reads, ...) therefore applies
+/// unchanged. `offset`/`length` are in plaintext coordinates, the same ones the
+/// normal `ReadPlan` uses for plain and compressed objects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GetObjectBodyCacheRangeWindow {
+    /// Complete plaintext length of the object, i.e. the length of the cached
+    /// full-object body that the window is sliced from.
+    pub total_len: i64,
+    pub offset: usize,
+    pub length: usize,
+}
+
+/// Resolves `range` for serving from a cached full-object body.
+///
+/// Returns `None` for a request without a range, for part-number reads, for
+/// any read the full-object allow-list rejects, and for a range that does not
+/// resolve against the plaintext length. `None` means "use the normal read
+/// path", which keeps the established error precedence (for example an
+/// unsatisfiable range still fails with `InvalidRange` from `ReadPlan`).
+pub fn get_object_body_cache_range_window(
+    range: &Option<HTTPRangeSpec>,
+    opts: &ObjectOptions,
+    info: &ObjectInfo,
+) -> Option<GetObjectBodyCacheRangeWindow> {
+    let range = range.as_ref()?;
+    if opts.part_number.is_some() {
+        return None;
+    }
+    let total_len = get_object_body_cache_plaintext_len(&None, opts, info)?;
+    let (offset, length) = range.get_offset_length(total_len).ok()?;
+    let length = usize::try_from(length).ok()?;
+    let end = offset.checked_add(length)?;
+    if i64::try_from(end).ok()? > total_len {
+        return None;
+    }
+    Some(GetObjectBodyCacheRangeWindow {
+        total_len,
+        offset,
+        length,
+    })
+}
+
 pub async fn lookup_get_object_body_cache_hook(
     bucket: &str,
     object: &str,
@@ -326,5 +373,83 @@ mod tests {
         })
         .await;
         assert!(!get_object_body_cache_hook_suppressed());
+    }
+
+    fn plain_object(size: i64) -> ObjectInfo {
+        ObjectInfo {
+            size,
+            actual_size: size,
+            ..Default::default()
+        }
+    }
+
+    fn range(start: i64, end: i64) -> Option<HTTPRangeSpec> {
+        Some(HTTPRangeSpec {
+            is_suffix_length: false,
+            start,
+            end,
+        })
+    }
+
+    fn window(total_len: i64, offset: usize, length: usize) -> Option<GetObjectBodyCacheRangeWindow> {
+        Some(GetObjectBodyCacheRangeWindow {
+            total_len,
+            offset,
+            length,
+        })
+    }
+
+    #[test]
+    fn range_window_resolves_bounded_open_and_suffix_ranges() {
+        let opts = ObjectOptions::default();
+        let info = plain_object(10);
+
+        assert_eq!(get_object_body_cache_range_window(&range(2, 4), &opts, &info), window(10, 2, 3));
+        // An end past the object is clamped, as on the normal read path.
+        assert_eq!(get_object_body_cache_range_window(&range(7, 100), &opts, &info), window(10, 7, 3));
+        assert_eq!(get_object_body_cache_range_window(&range(4, -1), &opts, &info), window(10, 4, 6));
+        let suffix = Some(HTTPRangeSpec {
+            is_suffix_length: true,
+            start: -3,
+            end: -1,
+        });
+        assert_eq!(get_object_body_cache_range_window(&suffix, &opts, &info), window(10, 7, 3));
+    }
+
+    #[test]
+    fn range_window_is_none_without_range_or_for_part_reads() {
+        let info = plain_object(10);
+        assert_eq!(get_object_body_cache_range_window(&None, &ObjectOptions::default(), &info), None);
+
+        let part_opts = ObjectOptions {
+            part_number: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(get_object_body_cache_range_window(&range(0, 3), &part_opts, &info), None);
+    }
+
+    #[test]
+    fn range_window_is_none_for_unsatisfiable_range() {
+        // Falls through to the normal read path, which reports InvalidRange.
+        let info = plain_object(10);
+        assert_eq!(get_object_body_cache_range_window(&range(10, 12), &ObjectOptions::default(), &info), None);
+    }
+
+    #[test]
+    fn range_window_inherits_full_object_allow_list() {
+        let opts = ObjectOptions::default();
+        assert_eq!(get_object_body_cache_range_window(&range(0, 0), &opts, &plain_object(0)), None);
+
+        let delete_marker = ObjectInfo {
+            delete_marker: true,
+            ..plain_object(10)
+        };
+        assert_eq!(get_object_body_cache_range_window(&range(0, 3), &opts, &delete_marker), None);
+
+        let data_movement = ObjectOptions {
+            data_movement: true,
+            ..Default::default()
+        };
+        assert_eq!(get_object_body_cache_range_window(&range(0, 3), &data_movement, &plain_object(10)), None);
     }
 }
