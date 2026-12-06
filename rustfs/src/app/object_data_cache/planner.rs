@@ -17,7 +17,9 @@
 use crate::app::object_data_cache::ObjectDataCacheAdapter;
 use crate::app::storage_api::object_usecase::StorageObjectInfo;
 use crate::storage::storage_api::ecstore_bucket::lifecycle::bucket_lifecycle_ops::LifecycleOps as _;
-use rustfs_object_data_cache::{ObjectDataCacheBodyVariant, ObjectDataCacheGetPlan, ObjectDataCacheGetRequest};
+use rustfs_object_data_cache::{
+    ObjectDataCacheBodyVariant, ObjectDataCacheGetPlan, ObjectDataCacheGetRequest, ObjectDataCachePlanSkipReason,
+};
 
 /// App-layer GET request snapshot used for cache planning.
 #[derive(Clone, Copy)]
@@ -72,31 +74,25 @@ fn build_get_object_body_cache_plan_inner(
         return GetObjectBodyCachePlan::Disabled;
     }
 
-    if request.has_range
-        || request.part_number.is_some()
-        || request.encryption_applied
-        || request.info.is_encrypted()
-        || request.info.delete_marker
-        || request.info.version_only
-        || request.info.metadata_only
-        // Remote (transitioned) objects are served from the warm tier; the
-        // ecstore hook already refuses them (hook.rs is_remote()), so the
-        // usecase-layer planner must exclude them too for a uniform contract.
-        || request.info.is_remote()
-        // Zero-length bodies save no I/O — ecstore returns an empty body before
-        // the hook probe — so admitting them only creates useless entries and
-        // inflates hit metrics. Mirrors should_buffer_get_object_in_memory_with_threshold.
-        || request.response_content_length <= 0
-    {
-        return GetObjectBodyCachePlan::Skip;
+    let skip = |reason: ObjectDataCachePlanSkipReason| {
+        if record_metric {
+            // Count app-layer exclusions in the same plan metric as engine
+            // decisions, so operators can see why GETs bypass the cache.
+            adapter.record_plan_skip(reason, u64::try_from(request.response_content_length).unwrap_or(0));
+        }
+        GetObjectBodyCachePlan::Skip
+    };
+
+    if let Some(reason) = app_layer_skip_reason(&request) {
+        return skip(reason);
     }
 
     let Some(etag) = request.info.etag.as_deref() else {
-        return GetObjectBodyCachePlan::Skip;
+        return skip(ObjectDataCachePlanSkipReason::MissingEtag);
     };
 
     let Ok(size) = u64::try_from(request.response_content_length) else {
-        return GetObjectBodyCachePlan::Skip;
+        return skip(ObjectDataCachePlanSkipReason::Empty);
     };
 
     // Nil version ids mean "no value" (see AGENTS.md); map them to None so the
@@ -139,6 +135,36 @@ fn build_get_object_body_cache_plan_inner(
         ObjectDataCacheGetPlan::Disabled | ObjectDataCacheGetPlan::SkipTooLarge => GetObjectBodyCachePlan::Skip,
         plan @ ObjectDataCacheGetPlan::Cacheable { .. } => GetObjectBodyCachePlan::Cacheable(plan),
     }
+}
+
+/// Returns why the app layer excludes this GET before an engine plan, checked
+/// in a fixed order so a request that matches several rules gets one reason.
+fn app_layer_skip_reason(request: &GetObjectBodyCacheRequest<'_>) -> Option<ObjectDataCachePlanSkipReason> {
+    let info = request.info;
+    let reason = if request.has_range {
+        ObjectDataCachePlanSkipReason::Range
+    } else if request.part_number.is_some() {
+        ObjectDataCachePlanSkipReason::PartNumber
+    } else if request.encryption_applied || info.is_encrypted() {
+        ObjectDataCachePlanSkipReason::Encrypted
+    } else if info.delete_marker {
+        ObjectDataCachePlanSkipReason::DeleteMarker
+    } else if info.version_only || info.metadata_only {
+        ObjectDataCachePlanSkipReason::MetadataOnly
+    } else if info.is_remote() {
+        // Remote (transitioned) objects are served from the warm tier; the
+        // ecstore hook already refuses them (hook.rs is_remote()), so the
+        // usecase-layer planner must exclude them too for a uniform contract.
+        ObjectDataCachePlanSkipReason::Remote
+    } else if request.response_content_length <= 0 {
+        // Zero-length bodies save no I/O — ecstore returns an empty body before
+        // the hook probe — so admitting them only creates useless entries and
+        // inflates hit metrics. Mirrors should_buffer_get_object_in_memory_with_threshold.
+        ObjectDataCachePlanSkipReason::Empty
+    } else {
+        return None;
+    };
+    Some(reason)
 }
 
 #[cfg(test)]
@@ -241,6 +267,122 @@ mod tests {
             })
             .sum::<u64>();
         assert_eq!(plans, 1);
+    }
+
+    /// Collects `(decision, reason, value)` for every plan counter series.
+    fn plan_series(snapshotter: &metrics_util::debugging::Snapshotter) -> Vec<(String, String, u64)> {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(composite, ..)| {
+                composite.kind() == MetricKind::Counter && composite.key().name() == "rustfs_object_data_cache_plan_total"
+            })
+            .map(|(composite, _unit, _description, value)| {
+                let label = |name: &str| {
+                    composite
+                        .key()
+                        .labels()
+                        .find(|label| label.key() == name)
+                        .map(|label| label.value().to_string())
+                        .unwrap_or_default()
+                };
+                let DebugValue::Counter(value) = value else {
+                    panic!("plan metric must be a counter");
+                };
+                (label("decision"), label("reason"), value)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn app_layer_skips_record_one_plan_with_reason() {
+        let base = crate::storage::storage_api::StorageObjectInfo {
+            etag: Some("etag".to_string()),
+            size: 4,
+            actual_size: 4,
+            ..Default::default()
+        };
+        let mut delete_marker = base.clone();
+        delete_marker.delete_marker = true;
+        let mut metadata_only = base.clone();
+        metadata_only.metadata_only = true;
+        let mut remote = base.clone();
+        remote.transitioned_object.status = "complete".to_string();
+        let mut missing_etag = base.clone();
+        missing_etag.etag = None;
+
+        // (info, response length, has_range, part_number, encryption_applied, reason)
+        let cases = [
+            (&base, 4, true, None, false, "range"),
+            // A ranged part read reports the range, the first matching rule.
+            (&base, 4, true, Some(1), false, "range"),
+            (&base, 4, false, Some(1), false, "part_number"),
+            (&base, 4, false, None, true, "encrypted"),
+            (&delete_marker, 4, false, None, false, "delete_marker"),
+            (&metadata_only, 4, false, None, false, "metadata_only"),
+            (&remote, 4, false, None, false, "remote"),
+            (&base, 0, false, None, false, "empty"),
+            (&missing_etag, 4, false, None, false, "missing_etag"),
+        ];
+        for (info, response_content_length, has_range, part_number, encryption_applied, reason) in cases {
+            let recorder = DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            metrics::with_local_recorder(&recorder, || {
+                let adapter = enabled_adapter();
+                let request = GetObjectBodyCacheRequest {
+                    bucket: "bucket",
+                    key: "object",
+                    info,
+                    response_content_length,
+                    has_range,
+                    part_number,
+                    encryption_applied,
+                };
+                assert!(matches!(
+                    build_get_object_body_cache_plan(&adapter, request),
+                    GetObjectBodyCachePlan::Skip
+                ));
+                // Revalidation of the same GET must not count it again.
+                assert!(matches!(
+                    build_get_object_body_cache_plan_for_revalidation(&adapter, request),
+                    GetObjectBodyCachePlan::Skip
+                ));
+            });
+            assert_eq!(
+                plan_series(&snapshotter),
+                vec![("skip".to_string(), reason.to_string(), 1)],
+                "case {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_adapter_records_no_plan_for_app_layer_skips() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            let adapter = ObjectDataCacheAdapter::disabled();
+            let info = crate::storage::storage_api::StorageObjectInfo {
+                etag: Some("etag".to_string()),
+                size: 4,
+                ..Default::default()
+            };
+            let plan = build_get_object_body_cache_plan(
+                &adapter,
+                GetObjectBodyCacheRequest {
+                    bucket: "bucket",
+                    key: "object",
+                    info: &info,
+                    response_content_length: 4,
+                    has_range: true,
+                    part_number: None,
+                    encryption_applied: false,
+                },
+            );
+            assert!(matches!(plan, GetObjectBodyCachePlan::Disabled));
+        });
+        assert!(plan_series(&snapshotter).is_empty());
     }
 
     #[test]

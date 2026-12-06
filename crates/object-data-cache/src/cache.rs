@@ -259,6 +259,20 @@ impl ObjectDataCache {
         ObjectDataCacheGetPlan::Cacheable { key }
     }
 
+    /// Records a plan decision for a GET that the caller excluded before
+    /// building an engine request, so `rustfs_object_data_cache_plan_total`
+    /// still counts it once, with `decision="skip"` and `reason` set to why.
+    /// Callers must not also call [`Self::plan_get`] for the same GET.
+    pub fn record_plan_skip(&self, reason: ObjectDataCachePlanSkipReason, size_bytes: u64) {
+        record_plan_decision(
+            self.backend.as_metric_label(),
+            self.config.mode,
+            "skip",
+            reason.as_metric_label(),
+            size_bytes,
+        );
+    }
+
     /// Looks up an object body from the configured backend.
     pub async fn lookup_body(&self, plan: &ObjectDataCacheGetPlan) -> ObjectDataCacheLookup {
         let lookup = match &self.backend {
@@ -606,6 +620,43 @@ impl ObjectDataCacheGetPlan {
     }
 }
 
+/// Why a GET was excluded from the object data cache before an engine plan
+/// was built. Each variant maps to one bounded `reason` metric label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectDataCachePlanSkipReason {
+    /// The request carried a `Range` header.
+    Range,
+    /// The request selected one part with `partNumber`.
+    PartNumber,
+    /// The object is stored encrypted, or the response is decrypted (SSE).
+    Encrypted,
+    /// The resolved version is a delete marker.
+    DeleteMarker,
+    /// The resolved object info carries metadata only, without a body.
+    MetadataOnly,
+    /// The object was transitioned to a remote tier.
+    Remote,
+    /// The response body is empty.
+    Empty,
+    /// The object info has no ETag, which the cache key requires.
+    MissingEtag,
+}
+
+impl ObjectDataCachePlanSkipReason {
+    pub(crate) const fn as_metric_label(self) -> &'static str {
+        match self {
+            Self::Range => "range",
+            Self::PartNumber => "part_number",
+            Self::Encrypted => "encrypted",
+            Self::DeleteMarker => "delete_marker",
+            Self::MetadataOnly => "metadata_only",
+            Self::Remote => "remote",
+            Self::Empty => "empty",
+            Self::MissingEtag => "missing_etag",
+        }
+    }
+}
+
 /// Result of a cache lookup attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObjectDataCacheLookup {
@@ -723,6 +774,7 @@ mod tests {
     use super::{
         ObjectDataCache, ObjectDataCacheFillResult, ObjectDataCacheGetPlan, ObjectDataCacheGetRequest,
         ObjectDataCacheInvalidationReason, ObjectDataCacheInvalidationResult, ObjectDataCacheLookup,
+        ObjectDataCachePlanSkipReason,
     };
     use crate::config::{ObjectDataCacheConfig, ObjectDataCacheMode};
     use crate::key::ObjectDataCacheIdentity;
@@ -848,6 +900,31 @@ mod tests {
             Some(1),
             "exactly one lookup outcome per GET"
         );
+    }
+
+    #[test]
+    fn record_plan_skip_labels_decision_and_reason() {
+        let cache = hit_only_cache();
+        let metrics = capture_metrics(|| async {
+            cache.record_plan_skip(ObjectDataCachePlanSkipReason::Range, 1024);
+        });
+
+        assert_eq!(counter_total(&metrics, "rustfs_object_data_cache_plan_total"), Some(1));
+        assert!(has_counter_with_label(
+            &metrics,
+            "rustfs_object_data_cache_plan_total",
+            ("decision", "skip")
+        ));
+        assert!(has_counter_with_label(
+            &metrics,
+            "rustfs_object_data_cache_plan_total",
+            ("reason", "range")
+        ));
+        assert!(has_counter_with_label(
+            &metrics,
+            "rustfs_object_data_cache_plan_total",
+            ("size_class", "le_4k")
+        ));
     }
 
     #[test]

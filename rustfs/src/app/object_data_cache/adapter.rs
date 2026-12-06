@@ -16,7 +16,7 @@ use bytes::Bytes;
 use rustfs_object_data_cache::{
     ObjectDataCache, ObjectDataCacheConfig, ObjectDataCacheConfigError, ObjectDataCacheFillResult, ObjectDataCacheGetPlan,
     ObjectDataCacheGetRequest, ObjectDataCacheIdentity, ObjectDataCacheInvalidationReason, ObjectDataCacheInvalidationResult,
-    ObjectDataCacheLookup, ObjectDataCacheMode, ObjectDataCacheStatsSnapshot,
+    ObjectDataCacheLookup, ObjectDataCacheMode, ObjectDataCachePlanSkipReason, ObjectDataCacheStatsSnapshot,
 };
 use std::{sync::Arc, time::Duration};
 use tracing::warn;
@@ -129,6 +129,11 @@ impl ObjectDataCacheAdapter {
     /// second request-level planning decision.
     pub(crate) fn plan_get_untracked(&self, request: ObjectDataCacheGetRequest<'_>) -> ObjectDataCacheGetPlan {
         self.cache.plan_get_untracked(request)
+    }
+
+    /// Counts a GET that the app layer excluded before building an engine plan.
+    pub(crate) fn record_plan_skip(&self, reason: ObjectDataCachePlanSkipReason, size_bytes: u64) {
+        self.cache.record_plan_skip(reason, size_bytes);
     }
 
     /// Executes an engine-level cache lookup.

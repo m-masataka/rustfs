@@ -76,7 +76,7 @@ pub mod stats;
 pub use cache::{
     ObjectDataCache, ObjectDataCacheBodyReservation, ObjectDataCacheFillResult, ObjectDataCacheGetPlan,
     ObjectDataCacheGetRequest, ObjectDataCacheInvalidationReason, ObjectDataCacheInvalidationResult, ObjectDataCacheLookup,
-    ObjectDataCacheReservedBody,
+    ObjectDataCachePlanSkipReason, ObjectDataCacheReservedBody,
 };
 #[cfg(feature = "cache")]
 pub use config::{ObjectDataCacheConfig, ObjectDataCacheMode};
