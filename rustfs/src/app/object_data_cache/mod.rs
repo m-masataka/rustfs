@@ -15,6 +15,7 @@
 //! App-layer object data cache adapter boundary.
 
 mod adapter;
+mod block;
 mod body;
 mod cold_fill;
 mod hook;
@@ -23,6 +24,10 @@ mod mutation_hook;
 mod planner;
 
 pub(crate) use adapter::ObjectDataCacheAdapter;
+pub(crate) use block::{
+    GetObjectBodyCacheBlockLookup, GetObjectBodyCacheBlockSpan, block_cache_enabled, lookup_get_object_body_cache_blocks,
+    spawn_get_object_body_cache_block_fill,
+};
 pub(crate) use body::{
     GetObjectBodyCacheLookup, fill_get_object_body_cache_from_buffered_body, fill_get_object_body_cache_from_materialized_body,
     lookup_get_object_body_cache_hit,

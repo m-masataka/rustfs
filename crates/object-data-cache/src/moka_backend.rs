@@ -343,7 +343,7 @@ impl MokaBackend {
                 async move {
                     // Explicit removals and replacements are already reconciled
                     // with the index by the caller; only true evictions leak.
-                    if !cause.was_evicted() {
+                    if !cause.was_evicted() || !key.body_variant.is_identity_indexed() {
                         return;
                     }
                     let Some(index) = index_for_eviction.upgrade() else {
@@ -577,14 +577,17 @@ impl MokaBackend {
         }
 
         let identity = ObjectDataCacheIdentity::new(Arc::clone(&key.bucket), Arc::clone(&key.object));
+        let identity_indexed = key.body_variant.is_identity_indexed();
         // Keep keys that are still cached or still mid-fill: another in-flight
         // fill for a different key of this identity may have registered in the
         // index but not yet published its cache entry, and must not be pruned.
-        self.index
-            .prune_missing(&identity, |candidate| {
-                self.cache.contains_key(candidate) || self.singleflight.has_inflight(candidate)
-            })
-            .await;
+        if identity_indexed {
+            self.index
+                .prune_missing(&identity, |candidate| {
+                    self.cache.contains_key(candidate) || self.singleflight.has_inflight(candidate)
+                })
+                .await;
+        }
 
         // The counter supplies uniqueness only; cache/index publication provides
         // the synchronization, so relaxed ordering is sufficient here.
@@ -639,10 +642,16 @@ impl MokaBackend {
             }
             // Register the key in the identity index BEFORE the entry becomes
             // visible in the cache, so a concurrent invalidation always finds it.
-            match index
-                .insert_generation(fill_identity.clone(), fill_key.clone(), generation)
-                .await
-            {
+            // Block entries skip the index (see `PlainBlockV1`); the clear fence
+            // still orders them against `clear`.
+            let insert_result = if identity_indexed {
+                index
+                    .insert_generation(fill_identity.clone(), fill_key.clone(), generation)
+                    .await
+            } else {
+                ObjectDataCacheGenerationalInsertResult::Duplicate
+            };
+            match insert_result {
                 ObjectDataCacheGenerationalInsertResult::Inserted { evicted } => {
                     for evicted in evicted {
                         #[cfg(test)]
@@ -694,12 +703,12 @@ impl MokaBackend {
             // An invalidation may have raced between the index and cache
             // inserts; re-check the index and undo the fill so the stale
             // body cannot outlive the invalidation.
-            let indexed = index.contains_generation(&fill_identity, &fill_key, generation).await;
+            let indexed = !identity_indexed || index.contains_generation(&fill_identity, &fill_key, generation).await;
             let result = if fill_generation.is_current() && indexed {
                 ObjectDataCacheFillResult::Inserted
             } else {
                 cache.remove(&fill_key).await;
-                if fill_generation.is_current() {
+                if identity_indexed && fill_generation.is_current() {
                     index.remove_generation(&fill_identity, &fill_key, generation).await;
                 }
                 ObjectDataCacheFillResult::SkippedInvalidationRace
@@ -979,6 +988,57 @@ mod tests {
         assert_eq!(result, ObjectDataCacheInvalidationResult::Removed { keys: 1 });
         assert!(matches!(lookup_a, ObjectDataCacheLookup::Miss));
         assert!(matches!(lookup_b, ObjectDataCacheLookup::Hit(_)));
+    }
+
+    fn block_plan(object: &str, block_index: u64, size: u64) -> ObjectDataCacheGetPlan {
+        ObjectDataCacheGetPlan::Cacheable {
+            key: ObjectDataCacheKey::new(
+                "bucket",
+                object,
+                None,
+                "etag",
+                size,
+                ObjectDataCacheBodyVariant::PlainBlockV1 { block_index },
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn block_entries_bypass_the_identity_budget_and_index() {
+        let mut config = enabled_config();
+        config.ttl = Duration::from_secs(30);
+        config.time_to_idle = Duration::from_secs(30);
+        config.identity_keys_max = 2;
+        let backend = MokaBackend::new(&config, Arc::new(ObjectDataCacheStats::default())).expect("moka backend should build");
+        let full = cacheable_plan("object", "etag");
+        assert_eq!(
+            backend.fill_body(&full, Bytes::from_static(b"whole")).await,
+            ObjectDataCacheFillResult::Inserted
+        );
+
+        // More blocks than identity_keys_max: none may evict another or the full body.
+        let blocks: Vec<_> = (0..4).map(|index| block_plan("object", index, 3)).collect();
+        for plan in &blocks {
+            assert_eq!(
+                backend.fill_body(plan, Bytes::from_static(b"blk")).await,
+                ObjectDataCacheFillResult::Inserted
+            );
+        }
+        for plan in blocks.iter().chain(std::iter::once(&full)) {
+            assert!(matches!(backend.lookup_body(plan).await, ObjectDataCacheLookup::Hit(_)));
+        }
+
+        // Identity invalidation walks the index only, so it drops the full body and
+        // leaves the unindexed blocks; clear still removes them.
+        let result = backend
+            .invalidate_object(&ObjectDataCacheIdentity::new("bucket", "object"))
+            .await;
+        assert_eq!(result, ObjectDataCacheInvalidationResult::Removed { keys: 1 });
+        assert!(matches!(backend.lookup_body(&blocks[0]).await, ObjectDataCacheLookup::Hit(_)));
+        let _ = backend.clear().await;
+        for plan in &blocks {
+            assert!(matches!(backend.lookup_body(plan).await, ObjectDataCacheLookup::Miss));
+        }
     }
 
     // ODC-36: invalidating an identity that was never cached reports NoOp so the

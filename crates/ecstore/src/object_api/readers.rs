@@ -531,7 +531,7 @@ impl GetObjectReader {
     /// range), while the stream and `buffered_body` carry only the window.
     /// `Bytes::slice` shares the cached allocation, so no body copy is made.
     pub fn from_cache_body_range(
-        mut object_info: ObjectInfo,
+        object_info: ObjectInfo,
         full_body: Bytes,
         window: super::GetObjectBodyCacheRangeWindow,
     ) -> Result<Self> {
@@ -547,12 +547,22 @@ impl GetObjectReader {
             .checked_add(window.length)
             .filter(|end| *end <= full_body.len())
             .ok_or_else(|| Error::other("cached GET range window exceeds the cached body"))?;
-        let body = full_body.slice(window.offset..end);
-        object_info.size = window.total_len;
+        Self::from_cache_window(object_info, full_body.slice(window.offset..end), window.total_len)
+    }
+
+    /// Builds a ranged reader whose body is exactly the requested window, for
+    /// example one assembled from cached blocks. Like
+    /// [`Self::from_cache_body_range`], `object_info.size` is the complete
+    /// plaintext length `total_len`.
+    pub fn from_cache_window(mut object_info: ObjectInfo, window_body: Bytes, total_len: i64) -> Result<Self> {
+        if i64::try_from(window_body.len()).map_or(true, |len| len > total_len) {
+            return Err(Error::other("cached GET range window exceeds the plaintext length"));
+        }
+        object_info.size = total_len;
         Ok(Self {
-            stream: Box::new(std::io::Cursor::new(body.clone())),
+            stream: Box::new(std::io::Cursor::new(window_body.clone())),
             object_info,
-            buffered_body: Some(body),
+            buffered_body: Some(window_body),
             body_source: GetObjectBodySource::HookServed,
         })
     }

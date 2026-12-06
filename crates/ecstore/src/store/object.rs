@@ -1067,6 +1067,16 @@ impl PreparedGetObjectReader {
         self
     }
 
+    /// Replaces the range this prepared value reads, keeping the same metadata
+    /// snapshot and read lock. The object data cache uses it to widen a ranged
+    /// read to whole cache blocks; the caller must pass a range that resolves
+    /// within [`Self::object_info`].
+    #[must_use]
+    pub fn with_range(mut self, range: Option<HTTPRangeSpec>) -> Self {
+        self.range = range;
+        self
+    }
+
     /// Attaches or clears the one-shot body sink before constructing the reader.
     #[must_use]
     pub fn with_sink(mut self, sink: Option<crate::object_api::GetObjectSink>) -> Self {

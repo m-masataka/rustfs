@@ -2991,6 +2991,56 @@ impl DefaultObjectUsecase {
         (i64::try_from(body.len()).ok() == Some(window.total_len)).then_some(body)
     }
 
+    /// Whole-object cache request that block plans derive their keys from.
+    fn block_cache_request<'a>(
+        bucket: &'a str,
+        key: &'a str,
+        info: &'a ObjectInfo,
+        window: GetObjectBodyCacheRangeWindow,
+    ) -> GetObjectBodyCacheRequest<'a> {
+        GetObjectBodyCacheRequest {
+            bucket,
+            key,
+            info,
+            response_content_length: window.total_len,
+            has_range: false,
+            part_number: None,
+            encryption_applied: info.is_encrypted(),
+        }
+    }
+
+    /// Buffers a block-aligned read, hands its blocks to a detached fill, and
+    /// returns a reader for the originally requested window. The aligned read
+    /// came from the same metadata snapshot the block plans are keyed on.
+    async fn serve_and_fill_cache_blocks(
+        cache_adapter: &Arc<ObjectDataCacheAdapter>,
+        bucket: &str,
+        key: &str,
+        mut reader: GetObjectReader,
+        span: GetObjectBodyCacheBlockSpan,
+        window: GetObjectBodyCacheRangeWindow,
+    ) -> S3Result<GetObjectReader> {
+        let aligned = match reader.buffered_body.take() {
+            Some(body) => body,
+            None => Bytes::from(reader.read_all().await.map_err(ApiError::from)?),
+        };
+        if aligned.len() != span.aligned_body_len() {
+            return Err(s3_error!(InternalError, "block-aligned read returned an unexpected length"));
+        }
+        let info = std::mem::take(&mut reader.object_info);
+        drop(reader);
+        spawn_get_object_body_cache_block_fill(
+            cache_adapter,
+            Self::block_cache_request(bucket, key, &info, window),
+            span,
+            &aligned,
+        );
+        let window_body = span
+            .window_of_aligned(&aligned)
+            .ok_or_else(|| s3_error!(InternalError, "block-aligned read does not cover the requested range"))?;
+        GetObjectReader::from_cache_window(info, window_body, window.total_len).map_err(|err| ApiError::from(err).into())
+    }
+
     fn get_object_io_planning_without_disk(manager: &ConcurrencyManager) -> GetObjectIoPlanning {
         let queue_status = manager.io_queue_status();
         let queue_snapshot = GetObjectQueueSnapshot::from_available_permits(
@@ -3235,6 +3285,7 @@ impl DefaultObjectUsecase {
         #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
         Self::ensure_rdma_token_fits_object(rdma_token.as_ref(), &rs, opts, initial_metadata.object_info())?;
         let mut prepared = Some(initial_metadata);
+        let mut block_fill: Option<(GetObjectBodyCacheBlockSpan, GetObjectBodyCacheRangeWindow)> = None;
         'snapshot: {
             let info = prepared
                 .as_ref()
@@ -3257,17 +3308,40 @@ impl DefaultObjectUsecase {
                 let Some(window) = get_object_body_cache_range_window(&rs, opts, info) else {
                     break 'snapshot;
                 };
-                let Some(body) =
-                    Self::lookup_get_object_body_cache_for_range(&cache_adapter, bucket, key, opts, info, window).await
-                else {
-                    break 'snapshot;
+                let full_body =
+                    Self::lookup_get_object_body_cache_for_range(&cache_adapter, bucket, key, opts, info, window).await;
+                let block_window = match (&full_body, block_cache_enabled()) {
+                    (None, true) => match GetObjectBodyCacheBlockSpan::from_window(window) {
+                        Some(span) => {
+                            let request = Self::block_cache_request(bucket, key, info, window);
+                            match lookup_get_object_body_cache_blocks(&cache_adapter, request, span).await {
+                                GetObjectBodyCacheBlockLookup::Hit(window_body) => Some(window_body),
+                                GetObjectBodyCacheBlockLookup::Miss => {
+                                    // Widen the normal read to whole blocks and fill them.
+                                    block_fill = Some((span, window));
+                                    None
+                                }
+                                GetObjectBodyCacheBlockLookup::Skip => None,
+                            }
+                        }
+                        None => None,
+                    },
+                    _ => None,
                 };
+                if full_body.is_none() && block_window.is_none() {
+                    break 'snapshot;
+                }
                 drop(metadata_admission.take());
                 let info = prepared
                     .take()
                     .ok_or_else(|| s3_error!(InternalError, "prepared cache-hit reader is unavailable"))?
                     .into_object_info();
-                let reader = GetObjectReader::from_cache_body_range(info, body, window).map_err(ApiError::from)?;
+                let reader = match (full_body, block_window) {
+                    (Some(body), _) => GetObjectReader::from_cache_body_range(info, body, window),
+                    (None, Some(window_body)) => GetObjectReader::from_cache_window(info, window_body, window.total_len),
+                    (None, None) => return Err(s3_error!(InternalError, "ranged cache hit has no body")),
+                }
+                .map_err(ApiError::from)?;
                 let read_setup = Self::finish_get_object_read(
                     envelope,
                     input,
@@ -3597,10 +3671,15 @@ impl DefaultObjectUsecase {
 
         #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
         let rdma_sink;
+        let block_fill = block_fill.filter(|_| prepared.is_some());
         let (mut io_planning, reader) = if let Some(prepared) = prepared.take() {
             let io_planning = metadata_admission
                 .take()
                 .ok_or_else(|| s3_error!(InternalError, "prepared metadata admission is unavailable"))?;
+            let prepared = match &block_fill {
+                Some((span, _)) => prepared.with_range(Some(span.aligned_range())),
+                None => prepared,
+            };
             #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
             let prepared = {
                 let (sink, handle) =
@@ -3667,6 +3746,10 @@ impl DefaultObjectUsecase {
             .await
             .map_err(map_get_object_reader_error)?;
             (io_planning, reader)
+        };
+        let reader = match block_fill {
+            Some((span, window)) => Self::serve_and_fill_cache_blocks(&cache_adapter, bucket, key, reader, span, window).await?,
+            None => reader,
         };
         let read_setup = Self::finish_get_object_read(
             envelope,

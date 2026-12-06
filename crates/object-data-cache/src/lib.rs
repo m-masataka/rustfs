@@ -83,7 +83,9 @@ pub use config::{ObjectDataCacheConfig, ObjectDataCacheMode};
 #[cfg(feature = "cache")]
 pub use error::ObjectDataCacheConfigError;
 #[cfg(feature = "cache")]
-pub use key::{NULL_VERSION_ID, ObjectDataCacheBodyVariant, ObjectDataCacheIdentity, ObjectDataCacheKey};
+pub use key::{
+    NULL_VERSION_ID, OBJECT_DATA_CACHE_BLOCK_BYTES, ObjectDataCacheBodyVariant, ObjectDataCacheIdentity, ObjectDataCacheKey,
+};
 #[cfg(feature = "runtime-memory")]
 pub use runtime_memory::{
     EffectiveMemory, MemoryBasis, effective_memory_from_system, resolve_effective_memory, select_effective_memory,

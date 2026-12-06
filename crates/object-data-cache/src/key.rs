@@ -27,12 +27,37 @@ fn intern_version_id(version_id: Option<&str>) -> Arc<str> {
     }
 }
 
+/// Plaintext length of one [`ObjectDataCacheBodyVariant::PlainBlockV1`] window.
+///
+/// Matches the erasure block size, so reading a whole aligned block costs the
+/// same disk I/O and decode as reading any sub-range of it.
+pub const OBJECT_DATA_CACHE_BLOCK_BYTES: u64 = 1024 * 1024;
+
 /// Response body variant supported by the cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ObjectDataCacheBodyVariant {
     /// Full plain object body.
     #[default]
     FullObjectPlainV1,
+    /// Plaintext bytes `[block_index * OBJECT_DATA_CACHE_BLOCK_BYTES, +size)`
+    /// of the object. The key's `size` is the block's body length (shorter for
+    /// the last block), and `etag`/`data_dir`/`mod_time` still anchor the write.
+    ///
+    /// Block entries are not registered in the identity index: correctness
+    /// rests on the write-unique key, so an overwritten object's blocks are
+    /// unreachable and only age out by TTL or capacity.
+    PlainBlockV1 {
+        /// Zero-based block number within the object's plaintext.
+        block_index: u64,
+    },
+}
+
+impl ObjectDataCacheBodyVariant {
+    /// True when fills of this variant register in the identity index, which
+    /// identity, prefix and bucket invalidation walk.
+    pub const fn is_identity_indexed(self) -> bool {
+        matches!(self, Self::FullObjectPlainV1)
+    }
 }
 
 /// Stable cache key for a reusable object body.

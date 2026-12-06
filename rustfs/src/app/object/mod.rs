@@ -299,15 +299,16 @@ use super::storage_api::object_usecase::{
     StorageObjectOptions as ObjectOptions, StorageObjectToDelete as ObjectToDelete, StoragePutObjReader as PutObjReader,
 };
 use crate::app::object_data_cache::{
-    ColdFillCoordinateOutcome, ColdFillDiskPermitOwner, ColdFillError, ColdFillProducer, GetObjectBodyCacheLookup,
-    GetObjectBodyCachePlan, GetObjectBodyCacheRequest, ObjectDataCacheAdapter, build_get_object_body_cache_plan,
+    ColdFillCoordinateOutcome, ColdFillDiskPermitOwner, ColdFillError, ColdFillProducer, GetObjectBodyCacheBlockLookup,
+    GetObjectBodyCacheBlockSpan, GetObjectBodyCacheLookup, GetObjectBodyCachePlan, GetObjectBodyCacheRequest,
+    ObjectDataCacheAdapter, block_cache_enabled, build_get_object_body_cache_plan,
     build_get_object_body_cache_plan_for_revalidation, coordinate_cold_fill, current_cold_fill_disk_permit_owner,
     fill_get_object_body_cache_from_buffered_body, fill_get_object_body_cache_from_materialized_body,
     invalidate_object_data_cache_after_copy_success, invalidate_object_data_cache_after_delete_success,
     invalidate_object_data_cache_after_put_success, invalidate_object_data_cache_before_mutation,
     invalidate_object_data_cache_objects_before_mutation, invalidate_object_data_cache_prefix_after_delete,
-    invalidate_object_data_cache_prefix_before_mutation, lookup_get_object_body_cache_hit,
-    lookup_preplanned_get_object_body_cache_hook,
+    invalidate_object_data_cache_prefix_before_mutation, lookup_get_object_body_cache_blocks, lookup_get_object_body_cache_hit,
+    lookup_preplanned_get_object_body_cache_hook, spawn_get_object_body_cache_block_fill,
 };
 #[cfg(test)]
 use crate::app::object_data_cache::{ColdFillRole, ColdFillWaitOutcome, scope_cold_fill_disk_permit_owner_for_test};

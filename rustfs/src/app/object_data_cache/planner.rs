@@ -53,19 +53,36 @@ pub(crate) fn build_get_object_body_cache_plan(
     adapter: &ObjectDataCacheAdapter,
     request: GetObjectBodyCacheRequest<'_>,
 ) -> GetObjectBodyCachePlan {
-    build_get_object_body_cache_plan_inner(adapter, request, true)
+    build_get_object_body_cache_plan_inner(adapter, request, ObjectDataCacheBodyVariant::FullObjectPlainV1, true)
 }
 
 pub(crate) fn build_get_object_body_cache_plan_for_revalidation(
     adapter: &ObjectDataCacheAdapter,
     request: GetObjectBodyCacheRequest<'_>,
 ) -> GetObjectBodyCachePlan {
-    build_get_object_body_cache_plan_inner(adapter, request, false)
+    build_get_object_body_cache_plan_inner(adapter, request, ObjectDataCacheBodyVariant::FullObjectPlainV1, false)
+}
+
+/// Builds the plan for one plaintext block of the object. `request` describes
+/// the WHOLE object read (no range); `block_len` becomes the key's body size.
+/// Every exclusion of the full-object plan applies unchanged.
+pub(crate) fn build_get_object_body_cache_block_plan(
+    adapter: &ObjectDataCacheAdapter,
+    request: GetObjectBodyCacheRequest<'_>,
+    block_index: u64,
+    block_len: i64,
+) -> GetObjectBodyCachePlan {
+    let request = GetObjectBodyCacheRequest {
+        response_content_length: block_len,
+        ..request
+    };
+    build_get_object_body_cache_plan_inner(adapter, request, ObjectDataCacheBodyVariant::PlainBlockV1 { block_index }, true)
 }
 
 fn build_get_object_body_cache_plan_inner(
     adapter: &ObjectDataCacheAdapter,
     request: GetObjectBodyCacheRequest<'_>,
+    body_variant: ObjectDataCacheBodyVariant,
     record_metric: bool,
 ) -> GetObjectBodyCachePlan {
     if adapter.is_disabled() {
@@ -127,7 +144,7 @@ fn build_get_object_body_cache_plan_inner(
         size,
         data_dir_u128,
         mod_time_unix_nanos,
-        body_variant: ObjectDataCacheBodyVariant::FullObjectPlainV1,
+        body_variant,
     };
 
     let engine_plan = if record_metric {
