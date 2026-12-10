@@ -5309,17 +5309,23 @@ fn apply_upgrade_format_version_update(metadata: &mut serde_json::Value, update:
     if version < current {
         return Err(s3_error!(InvalidRequest, "format-version cannot be downgraded"));
     }
-    if current == 1
-        && version == 2
-        && let Some(snapshots) = metadata.get_mut("snapshots").and_then(serde_json::Value::as_array_mut)
-    {
-        for snapshot in snapshots {
-            snapshot
-                .as_object_mut()
-                .ok_or_else(|| s3_error!(InvalidRequest, "snapshot must be an object"))?
-                .entry("sequence-number".to_string())
-                .or_insert_with(|| serde_json::Value::from(0));
+    if current == 1 && version == 2 {
+        if let Some(snapshots) = metadata.get_mut("snapshots").and_then(serde_json::Value::as_array_mut) {
+            for snapshot in snapshots {
+                snapshot
+                    .as_object_mut()
+                    .ok_or_else(|| s3_error!(InvalidRequest, "snapshot must be an object"))?
+                    .entry("sequence-number".to_string())
+                    .or_insert_with(|| serde_json::Value::from(0));
+            }
         }
+        // v1 snapshots all have sequence number 0, so the upgraded table starts
+        // at last-sequence-number 0 (as in Iceberg Java). Seed it here, not only
+        // in the post-commit field sync, so a snapshot added later in the same
+        // commit can advance it.
+        metadata_object_mut(metadata)?
+            .entry("last-sequence-number".to_string())
+            .or_insert_with(|| serde_json::Value::from(0));
     }
     metadata_object_mut(metadata)?.insert("format-version".to_string(), serde_json::Value::from(version));
     Ok(())
@@ -5853,6 +5859,8 @@ where
                     apply_add_snapshot_update(&mut snapshot_state, update)?;
                 }
                 Some("remove-snapshots") => apply_remove_snapshots_update(&mut snapshot_state, update)?,
+                // A later add-snapshot must be checked against the upgraded format version.
+                Some("upgrade-format-version") => apply_upgrade_format_version_update(&mut snapshot_state, update)?,
                 _ => {}
             }
         }

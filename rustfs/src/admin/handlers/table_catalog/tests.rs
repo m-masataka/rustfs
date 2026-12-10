@@ -5989,6 +5989,282 @@ fn format_upgrade_assigns_v1_snapshot_sequences_and_rejects_v3() {
     assert_eq!(error.status_code(), Some(StatusCode::NOT_ACCEPTABLE));
 }
 
+#[test]
+fn format_upgrade_seeds_last_sequence_number_from_v1_metadata() {
+    // v1 metadata has no last-sequence-number; later updates in the same
+    // commit (add-snapshot) read it before the post-commit field sync runs.
+    let mut metadata = serde_json::json!({"format-version": 1, "snapshots": []});
+    apply_upgrade_format_version_update(
+        &mut metadata,
+        &serde_json::json!({"action": "upgrade-format-version", "format-version": 2}),
+    )
+    .expect("v1 metadata should upgrade to v2");
+    assert_eq!(metadata["last-sequence-number"], 0);
+
+    let mut without_snapshots = serde_json::json!({"format-version": 1});
+    apply_upgrade_format_version_update(
+        &mut without_snapshots,
+        &serde_json::json!({"action": "upgrade-format-version", "format-version": 2}),
+    )
+    .expect("v1 metadata without a snapshot list should upgrade to v2");
+    assert_eq!(without_snapshots["last-sequence-number"], 0);
+}
+
+#[tokio::test]
+async fn v1_table_upgrade_and_append_commit_together() {
+    // PyIceberg sends `tx.upgrade_table_version(2); tx.append(...)` as one
+    // commit: upgrade-format-version, then the first v2 snapshot.
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    let store = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
+    let namespace = crate::table_catalog::Namespace::parse("analytics").unwrap();
+    create_standard_events_table(&store, &backend, &namespace).await;
+    let created = create_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        serde_json::from_value(serde_json::json!({
+            "name": "legacy", "properties": {"format-version": "1"},
+            "schema": {"type": "struct", "fields": [{"id": 1, "name": "id", "required": true, "type": "long"}]}
+        }))
+        .unwrap(),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.metadata["format-version"], 1);
+    assert!(created.metadata.get("last-sequence-number").is_none());
+    let location = created.metadata["location"].as_str().unwrap();
+    let manifest_list = format!("{location}/metadata/snap-10.avro");
+    let data_file = format!("{location}/data/part-10.parquet");
+    seed_test_snapshot_manifest(&backend, "warehouse", &manifest_list, 10, 1, &[(&data_file, 0, 1, 10, 1)]).await;
+
+    let committed = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "legacy",
+        serde_json::from_value(serde_json::json!({"updates": [
+            {"action": "upgrade-format-version", "format-version": 2},
+            {"action": "add-snapshot", "snapshot": {
+                "snapshot-id": 10, "sequence-number": 1, "timestamp-ms": created.metadata["last-updated-ms"].as_i64().unwrap() + 1,
+                "manifest-list": manifest_list, "summary": {"operation": "append"}
+            }},
+            {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": 10}
+        ]}))
+        .unwrap(),
+    )
+    .await
+    .expect("upgrading to v2 and adding the first v2 snapshot in one commit should succeed");
+
+    assert_eq!(committed.metadata["format-version"], 2);
+    assert_eq!(committed.metadata["last-sequence-number"], 1);
+    assert_eq!(committed.metadata["current-snapshot-id"], 10);
+}
+
+async fn create_v1_legacy_table(
+    store: &crate::table_catalog::ObjectTableCatalogStore<TestTableCatalogObjectBackend>,
+    backend: &TestTableCatalogObjectBackend,
+    namespace: &crate::table_catalog::Namespace,
+) -> RestCreateTableResponse {
+    create_standard_events_table(store, backend, namespace).await;
+    create_table_response(
+        store,
+        &trusted_table_commit_backend(backend),
+        "warehouse",
+        namespace,
+        serde_json::from_value(serde_json::json!({
+            "name": "legacy", "properties": {"format-version": "1"},
+            "schema": {"type": "struct", "fields": [{"id": 1, "name": "id", "required": true, "type": "long"}]}
+        }))
+        .unwrap(),
+        true,
+    )
+    .await
+    .unwrap()
+}
+
+/// Writes a v1 manifest (no sequence numbers) listing one added data file and
+/// the data file itself, returning the manifest length.
+async fn seed_test_v1_manifest(
+    backend: &TestTableCatalogObjectBackend,
+    manifest: &str,
+    data_file: &str,
+    snapshot_id: i64,
+) -> usize {
+    use apache_avro::types::Value;
+    let schema = apache_avro::Schema::parse_str(
+        r#"{
+        "type": "record", "name": "manifest_entry", "fields": [
+            {"name": "status", "type": "int"},
+            {"name": "snapshot_id", "type": "long"},
+            {"name": "data_file", "type": {"type": "record", "name": "data_file", "fields": [
+                {"name": "file_path", "type": "string"},
+                {"name": "file_format", "type": "string"},
+                {"name": "partition", "type": {"type": "record", "name": "partition", "fields": []}},
+                {"name": "record_count", "type": "long"},
+                {"name": "file_size_in_bytes", "type": "long"},
+                {"name": "block_size_in_bytes", "type": "long"}
+            ]}}
+        ]
+    }"#,
+    )
+    .unwrap();
+    let mut writer = apache_avro::Writer::new(&schema, Vec::new()).unwrap();
+    writer.add_user_metadata("partition-spec-id".to_string(), "0").unwrap();
+    writer
+        .append_value(Value::Record(vec![
+            ("status".to_string(), Value::Int(1)),
+            ("snapshot_id".to_string(), Value::Long(snapshot_id)),
+            (
+                "data_file".to_string(),
+                Value::Record(vec![
+                    ("file_path".to_string(), Value::String(data_file.to_string())),
+                    ("file_format".to_string(), Value::String("PARQUET".to_string())),
+                    ("partition".to_string(), Value::Record(Vec::new())),
+                    ("record_count".to_string(), Value::Long(1)),
+                    ("file_size_in_bytes".to_string(), Value::Long(1)),
+                    ("block_size_in_bytes".to_string(), Value::Long(64 * 1024 * 1024)),
+                ]),
+            ),
+        ]))
+        .unwrap();
+    let bytes = writer.into_inner().unwrap();
+    let length = bytes.len();
+    backend
+        .put_bytes("warehouse", &test_snapshot_object_key("warehouse", manifest), bytes)
+        .await;
+    backend
+        .put_bytes("warehouse", &test_snapshot_object_key("warehouse", data_file), b"v1".to_vec())
+        .await;
+    length
+}
+
+#[tokio::test]
+async fn v1_table_with_history_upgrade_and_append_commit_together() {
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    let store = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
+    let namespace = crate::table_catalog::Namespace::parse("analytics").unwrap();
+    let created = create_v1_legacy_table(&store, &backend, &namespace).await;
+    let location = created.metadata["location"].as_str().unwrap();
+    let timestamp = created.metadata["last-updated-ms"].as_i64().unwrap();
+
+    // A v1 snapshot: no sequence-number, with an inline v1 manifest.
+    let old_file = format!("{location}/data/part-10.parquet");
+    let old_manifest = format!("{location}/metadata/manifest-10.avro");
+    let old_manifest_length = seed_test_v1_manifest(&backend, &old_manifest, &old_file, 10).await;
+    commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "legacy",
+        serde_json::from_value(serde_json::json!({"updates": [
+            {"action": "add-snapshot", "snapshot": {
+                "snapshot-id": 10, "timestamp-ms": timestamp + 1, "manifests": [old_manifest],
+                "summary": {"operation": "append"}
+            }},
+            {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": 10}
+        ]}))
+        .unwrap(),
+    )
+    .await
+    .expect("a v1 snapshot should commit");
+
+    // The first v2 append keeps the v1 manifest (sequence 0) and adds a new one (sequence 1).
+    let new_file = format!("{location}/data/part-11.parquet");
+    let new_manifest = format!("{location}/metadata/manifest-snap-11.avro");
+    let new_list = format!("{location}/metadata/snap-11.avro");
+    let new_files = [(new_file.as_str(), 0, 1, 11, 1)];
+    seed_test_manifest(&backend, "warehouse", &new_manifest, &new_files).await;
+    let list_bytes = crate::table_catalog::test_support::manifest_list_avro_entries_with_min_sequences(&[
+        (&old_manifest, old_manifest_length, 0, 0, 0, 0, 10),
+        (&new_manifest, test_manifest_avro_bytes(&new_files).len(), 0, 0, 1, 1, 11),
+    ]);
+    backend
+        .put_bytes("warehouse", &test_snapshot_object_key("warehouse", &new_list), list_bytes)
+        .await;
+    let committed = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "legacy",
+        serde_json::from_value(serde_json::json!({"updates": [
+            {"action": "upgrade-format-version", "format-version": 2},
+            {"action": "add-snapshot", "snapshot": {
+                "snapshot-id": 11, "parent-snapshot-id": 10, "sequence-number": 1, "timestamp-ms": timestamp + 2,
+                "manifest-list": new_list, "summary": {"operation": "append"}
+            }},
+            {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": 11}
+        ]}))
+        .unwrap(),
+    )
+    .await
+    .expect("upgrading a v1 table with history and appending in one commit should succeed");
+
+    let metadata = &committed.metadata;
+    assert_eq!(metadata["format-version"], 2);
+    assert_eq!(metadata["last-sequence-number"], 1);
+    assert_eq!(metadata["current-snapshot-id"], 11);
+    let snapshots = metadata["snapshots"].as_array().unwrap();
+    let sequence_of = |id: i64| {
+        snapshots
+            .iter()
+            .find(|snapshot| snapshot["snapshot-id"] == id)
+            .map(|snapshot| snapshot["sequence-number"].clone())
+    };
+    assert_eq!(sequence_of(10), Some(serde_json::json!(0)));
+    assert_eq!(sequence_of(11), Some(serde_json::json!(1)));
+    let entry = store.load_table("warehouse", "analytics", "legacy").await.unwrap().unwrap();
+    let live_files = load_snapshot_live_files(&backend, "warehouse", &entry, metadata, Some(11))
+        .await
+        .expect("live files of the new snapshot should load");
+    assert!(live_files.contains(&old_file), "the v1 data file should stay live");
+    assert!(live_files.contains(&new_file), "the appended file should be live");
+    assert_eq!(live_files.live_file_count(), 2);
+}
+
+#[tokio::test]
+async fn v1_table_upgrade_with_non_advancing_snapshot_is_rejected_atomically() {
+    let backend = TestTableCatalogObjectBackend::content_addressed();
+    let store = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
+    let namespace = crate::table_catalog::Namespace::parse("analytics").unwrap();
+    let created = create_v1_legacy_table(&store, &backend, &namespace).await;
+    let location = created.metadata["location"].as_str().unwrap();
+    let manifest_list = format!("{location}/metadata/snap-10.avro");
+    let data_file = format!("{location}/data/part-10.parquet");
+    seed_test_snapshot_manifest(&backend, "warehouse", &manifest_list, 10, 0, &[(&data_file, 0, 1, 10, 0)]).await;
+    let before = store.load_table("warehouse", "analytics", "legacy").await.unwrap().unwrap();
+
+    // After the upgrade last-sequence-number is 0, so a v2 snapshot must use at least 1.
+    let error = commit_table_response(
+        &store,
+        &trusted_table_commit_backend(&backend),
+        "warehouse",
+        &namespace,
+        "legacy",
+        serde_json::from_value(serde_json::json!({"updates": [
+            {"action": "upgrade-format-version", "format-version": 2},
+            {"action": "add-snapshot", "snapshot": {
+                "snapshot-id": 10, "sequence-number": 0, "timestamp-ms": created.metadata["last-updated-ms"].as_i64().unwrap() + 1,
+                "manifest-list": manifest_list, "summary": {"operation": "append"}
+            }},
+            {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": 10}
+        ]}))
+        .unwrap(),
+    )
+    .await
+    .expect_err("a v2 snapshot that does not advance the sequence number must be rejected");
+    assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+
+    let after = store.load_table("warehouse", "analytics", "legacy").await.unwrap().unwrap();
+    assert_eq!(after.generation, before.generation, "the failed commit must not publish the upgrade");
+    assert_eq!(after.metadata_location, before.metadata_location);
+    assert_eq!(after.format_version, 1);
+}
+
 #[tokio::test]
 async fn create_table_response_writes_initial_metadata_for_standard_request() {
     let store = TestTableCatalogStore::default();
